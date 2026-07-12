@@ -24,6 +24,7 @@ import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.SystemCapabilities
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
+import com.pentaircontrol.pool.domain.TemperatureUnitSource
 import com.pentaircontrol.pool.settings.AppPreferencesStore
 import com.pentaircontrol.pool.settings.ControllerIdentity
 import com.pentaircontrol.pool.settings.ControllerTempUnitStore
@@ -262,10 +263,12 @@ class SiteSession(
         instrumentation.onAdapterCreated()
         val newAdapter = factory()
         try {
+            // Seed fallback before connect so first snapshot can use saved unit if needed.
+            applyFallbackToAdapter(newAdapter, confirmedTemperatureUnit.get())
             instrumentation.onConnectCall()
             newAdapter.connect(target)
             var snap = newAdapter.snapshot.value ?: newAdapter.refresh()
-            snap = applyConfirmedUnitIfPresent(newAdapter, snap)
+            snap = reconcileEffectiveTemperatureUnit(newAdapter, snap)
             if (!tryInstallAdapter(gen, target, newAdapter, snap)) {
                 cleanup.scheduleDisconnect(newAdapter)
                 if (closed.get()) {
@@ -297,21 +300,28 @@ class SiteSession(
     fun confirmSessionTemperatureUnit(unit: TemperatureUnit) {
         if (closed.get()) return
         if (unit == TemperatureUnit.UNKNOWN) return
+        // Never override a controller-reported unit.
+        val current = _site.value
+        if (current?.temperatureUnitSource == TemperatureUnitSource.CONTROLLER) {
+            return
+        }
         confirmedTemperatureUnit.set(unit)
         val a = adapterRef.get()
-        if (a is ScreenLogicAdapter) {
-            a.confirmTemperatureUnit(unit)
+        applyFallbackToAdapter(a, unit)
+        if (current?.temperatureUnitSource != TemperatureUnitSource.CONTROLLER) {
+            _site.value = current?.withConfirmedUnit(unit, TemperatureUnitSource.SAVED_OR_SESSION)
+                ?: a?.snapshot?.value
         }
-        _site.value = _site.value?.withConfirmedUnit(unit)
-        // Persist for this controller only (opaque key — never system code / password).
+        // Persist fallback for this controller only (opaque key — never system code / password).
+        // Simulator / adapter-declared units are not persisted here (no controller key).
         activeControllerKey.get()?.let { key ->
             ControllerTempUnitStore.save(settings, key, unit)
         }
     }
 
     /**
-     * Clears the saved temperature scale for the currently connected controller only.
-     * Session unit reverts to UNKNOWN until the user confirms again.
+     * Clears the **saved fallback** preference for the active controller.
+     * Does **not** erase a controller-reported unit on the live snapshot.
      */
     fun forgetSavedTemperatureUnit() {
         if (closed.get()) return
@@ -321,9 +331,19 @@ class SiteSession(
         confirmedTemperatureUnit.set(null)
         val a = adapterRef.get()
         if (a is ScreenLogicAdapter) {
-            a.confirmTemperatureUnit(TemperatureUnit.UNKNOWN)
+            a.clearFallbackTemperatureUnit()
+            // Prefer adapter snapshot (still has controller unit if reported).
+            _site.value = a.snapshot.value
+        } else if (_site.value?.temperatureUnitSource == TemperatureUnitSource.CONTROLLER ||
+            _site.value?.temperatureUnitSource == TemperatureUnitSource.ADAPTER
+        ) {
+            // Keep authoritative unit
+        } else {
+            _site.value = _site.value?.withConfirmedUnit(
+                TemperatureUnit.UNKNOWN,
+                TemperatureUnitSource.UNKNOWN
+            )
         }
-        _site.value = _site.value?.withConfirmedUnit(TemperatureUnit.UNKNOWN)
     }
 
     fun sessionConfirmedTemperatureUnit(): TemperatureUnit? = confirmedTemperatureUnit.get()
@@ -417,7 +437,7 @@ class SiteSession(
         try {
             val snap = a.refresh()
             if (closed.get()) return
-            _site.value = applyConfirmedUnitIfPresent(a, snap)
+            _site.value = reconcileEffectiveTemperatureUnit(a, snap)
             consecutiveRefreshFailures = 0
             _connection.value = a.connection.value
         } catch (e: Exception) {
@@ -520,7 +540,7 @@ class SiteSession(
         if (a != null && _connection.value.isLiveConnected && !closed.get()) {
             try {
                 val snap = a.snapshot.value ?: a.refresh()
-                _site.value = applyConfirmedUnitIfPresent(a, snap)
+                _site.value = reconcileEffectiveTemperatureUnit(a, snap)
                 _connection.value = a.connection.value
             } catch (_: Exception) {
             }
@@ -542,7 +562,7 @@ class SiteSession(
                         val a = adapterRef.get() ?: continue
                         val snap = a.refresh()
                         if (closed.get() || connectionGeneration.get() != forGeneration) break
-                        _site.value = applyConfirmedUnitIfPresent(a, snap)
+                        _site.value = reconcileEffectiveTemperatureUnit(a, snap)
                         consecutiveRefreshFailures = 0
                         _connection.value = a.connection.value
                     } catch (e: Exception) {
@@ -646,10 +666,11 @@ class SiteSession(
             instrumentation.onAdapterCreated()
             val fresh = factory()
             try {
+                applyFallbackToAdapter(fresh, confirmedTemperatureUnit.get())
                 instrumentation.onConnectCall()
                 fresh.connect(target)
                 var snap = fresh.snapshot.value ?: fresh.refresh()
-                snap = applyConfirmedUnitIfPresent(fresh, snap)
+                snap = reconcileEffectiveTemperatureUnit(fresh, snap)
                 if (!tryInstallAdapter(generation, target, fresh, snap)) {
                     cleanup.scheduleDisconnect(fresh)
                     return false
@@ -706,15 +727,70 @@ class SiteSession(
         }
     }
 
-    private fun applyConfirmedUnitIfPresent(
+    /**
+     * Effective unit precedence:
+     * 1. Controller-reported / adapter-declared unit already on [snap]
+     * 2. Saved or session fallback ([confirmedTemperatureUnit])
+     * 3. UNKNOWN
+     *
+     * When the controller reports a unit, persist it (correcting any conflicting saved value).
+     * Simulator (ADAPTER source) is never written to preferences.
+     */
+    private fun reconcileEffectiveTemperatureUnit(
         adapter: PoolSystemAdapter,
         snap: SiteSnapshot
     ): SiteSnapshot {
-        val unit = confirmedTemperatureUnit.get() ?: return snap
-        if (adapter is ScreenLogicAdapter) {
-            adapter.confirmTemperatureUnit(unit)
+        when (snap.temperatureUnitSource) {
+            TemperatureUnitSource.CONTROLLER -> {
+                if (snap.temperatureUnit != TemperatureUnit.UNKNOWN) {
+                    confirmedTemperatureUnit.set(snap.temperatureUnit)
+                    activeControllerKey.get()?.let { key ->
+                        ControllerTempUnitStore.save(settings, key, snap.temperatureUnit)
+                    }
+                }
+                return snap
+            }
+            TemperatureUnitSource.ADAPTER -> {
+                // Simulator / profile — authoritative, not persisted.
+                return snap
+            }
+            TemperatureUnitSource.SAVED_OR_SESSION,
+            TemperatureUnitSource.UNKNOWN -> {
+                // May still need fallback if UNKNOWN
+            }
         }
-        return snap.withConfirmedUnit(unit)
+
+        if (snap.temperatureUnit != TemperatureUnit.UNKNOWN &&
+            snap.temperatureUnitSource == TemperatureUnitSource.SAVED_OR_SESSION
+        ) {
+            return snap
+        }
+
+        val fallback = confirmedTemperatureUnit.get()
+        if (fallback != null && fallback != TemperatureUnit.UNKNOWN) {
+            applyFallbackToAdapter(adapter, fallback)
+            // If adapter already has controller unit after apply, re-read
+            if (adapter is ScreenLogicAdapter) {
+                val reported = adapter.controllerReportedTemperatureUnit()
+                if (reported != null) {
+                    val corrected = snap.withConfirmedUnit(reported, TemperatureUnitSource.CONTROLLER)
+                    activeControllerKey.get()?.let { key ->
+                        ControllerTempUnitStore.save(settings, key, reported)
+                    }
+                    confirmedTemperatureUnit.set(reported)
+                    return corrected
+                }
+            }
+            return snap.withConfirmedUnit(fallback, TemperatureUnitSource.SAVED_OR_SESSION)
+        }
+        return snap
+    }
+
+    private fun applyFallbackToAdapter(adapter: PoolSystemAdapter?, unit: TemperatureUnit?) {
+        if (adapter == null || unit == null) return
+        if (adapter is ScreenLogicAdapter) {
+            adapter.setFallbackTemperatureUnit(unit)
+        }
     }
 
     private fun clearCredentialsSync() {

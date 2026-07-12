@@ -21,18 +21,12 @@ import com.pentaircontrol.pool.data.HeatMode as LegacyHeatMode
  * Maps ScreenLogic DTOs into vendor-neutral domain models.
  * Protocol integers become opaque domain IDs here.
  *
- * ## Temperature unit evidence (Phase 1.2)
+ * ## Temperature unit
  *
- * Inspected protocol surfaces in this codebase and community references:
- * - Pool status (`POOLSTATUS`) decodes raw i32 temperature values with **no unit field**.
- * - `CTRLCONFIG` refresh is best-effort for circuit names only; this client does not decode
- *   a temperature-scale flag from the controller config payload.
- * - Official ScreenLogic UI allows Fahrenheit/Celsius in General Settings, and community
- *   APIs note values are "in whatever scale your pool is set to" — but that scale is **not**
- *   exposed as a reliable field on the IP status path we implement today.
- *
- * Therefore [temperatureUnit] defaults to [TemperatureUnit.UNKNOWN] unless the caller
- * supplies a session-confirmed unit. We do **not** infer °F from locale, IP, or magnitude.
+ * - `POOLSTATUS` carries raw i32 temperatures with **no** unit field.
+ * - `CTRLCONFIG` includes an `isCelsius` byte (decoded by [com.pentaircontrol.pool.protocol.ControllerConfigDecoder]).
+ * - Callers pass the **effective** unit (controller-reported preferred over saved/manual fallback).
+ * - Never infer unit from locale, IP, or temperature magnitude.
  */
 object ScreenLogicMapper {
 

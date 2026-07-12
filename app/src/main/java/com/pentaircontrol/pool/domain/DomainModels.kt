@@ -306,6 +306,21 @@ data class SystemCapabilities(
 }
 
 /**
+ * Where [SiteSnapshot.temperatureUnit] came from.
+ * Controller-reported values are authoritative over saved/manual fallbacks.
+ */
+enum class TemperatureUnitSource {
+    /** Equipment configuration reported the scale (e.g. ScreenLogic CTRLCONFIG isCelsius). */
+    CONTROLLER,
+    /** Simulator / adapter-declared profile unit. */
+    ADAPTER,
+    /** Per-controller remembered preference or this-session confirmation. */
+    SAVED_OR_SESSION,
+    /** No known unit — heat setpoints blocked until confirmation or controller report. */
+    UNKNOWN
+}
+
+/**
  * Reported equipment snapshot. Bodies are a list — pool-only and spa-only are valid.
  */
 data class SiteSnapshot(
@@ -321,10 +336,12 @@ data class SiteSnapshot(
     val source: ConnectionPath = ConnectionPath.UNKNOWN,
     val capabilities: SystemCapabilities = SystemCapabilities(),
     /**
-     * System / session temperature unit for this snapshot.
-     * UNKNOWN means heat setpoint submission must wait for explicit session confirmation.
+     * System temperature unit for this snapshot.
+     * UNKNOWN means heat setpoint submission must wait for confirmation or controller report.
      */
-    val temperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN
+    val temperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN,
+    /** Provenance for [temperatureUnit] — drives Settings UX and override rules. */
+    val temperatureUnitSource: TemperatureUnitSource = TemperatureUnitSource.UNKNOWN
 ) {
     val activeCircuitCount: Int get() = circuits.count { it.isOn }
 
@@ -340,10 +357,17 @@ data class SiteSnapshot(
      * Re-label all temperatures with an explicit unit (raw numeric values unchanged).
      * [TemperatureUnit.UNKNOWN] is allowed when forgetting a saved scale for this session.
      */
-    fun withConfirmedUnit(unit: TemperatureUnit): SiteSnapshot {
+    fun withConfirmedUnit(
+        unit: TemperatureUnit,
+        unitSource: TemperatureUnitSource = when (unit) {
+            TemperatureUnit.UNKNOWN -> TemperatureUnitSource.UNKNOWN
+            else -> TemperatureUnitSource.SAVED_OR_SESSION
+        }
+    ): SiteSnapshot {
         fun Temperature?.relabel(): Temperature? = this?.copy(unit = unit)
         return copy(
             temperatureUnit = unit,
+            temperatureUnitSource = unitSource,
             airTemp = airTemp.relabel(),
             bodies = bodies.map { b ->
                 b.copy(

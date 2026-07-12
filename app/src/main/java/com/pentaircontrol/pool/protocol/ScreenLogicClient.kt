@@ -2,6 +2,7 @@ package com.pentaircontrol.pool.protocol
 
 import com.pentaircontrol.pool.data.GatewayInfo
 import com.pentaircontrol.pool.data.PoolStatus
+import com.pentaircontrol.pool.domain.TemperatureUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -12,6 +13,7 @@ import java.io.BufferedOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * TCP client for a Pentair ScreenLogic protocol adapter (local or remote).
@@ -34,6 +36,21 @@ class ScreenLogicClient(
     private val writeMutex = Mutex()
     private val senderId = AtomicInteger(0)
     private val circuitNames = mutableMapOf<Int, String>()
+
+    /**
+     * Controller-reported temperature scale from a successful CTRLCONFIG decode.
+     * Retained for the client lifetime; a later malformed refresh does not clear it.
+     * Reset only when this client instance is discarded / disconnected.
+     */
+    private val learnedConfiguredUnit = AtomicReference<TemperatureUnit?>(null)
+
+    /**
+     * Unit from structured controller configuration, if known.
+     * `isCelsius == true` → [TemperatureUnit.CELSIUS], false → [TemperatureUnit.FAHRENHEIT].
+     * Null when config has not successfully reported a scale.
+     */
+    val configuredTemperatureUnit: TemperatureUnit?
+        get() = learnedConfiguredUnit.get()
 
     @Volatile
     var isConnected: Boolean = false
@@ -123,6 +140,8 @@ class ScreenLogicClient(
 
     private fun disconnectInternal() {
         isConnected = false
+        learnedConfiguredUnit.set(null)
+        circuitNames.clear()
         try {
             input?.close()
         } catch (_: Exception) {
@@ -175,11 +194,24 @@ class ScreenLogicClient(
         }
     }
 
-    /** Test/internal: apply a CTRLCONFIG payload without network. */
+    /**
+     * Apply a CTRLCONFIG payload (network or test fixture).
+     * Circuit names update when structured records decode successfully.
+     * Configured temperature unit is only **written** when [ControllerConfigDecoder.Result.isCelsius]
+     * is non-null — a failed/malformed decode never erases a previously learned unit.
+     */
     fun applyControllerConfig(payload: ByteArray) {
         val decoded = ControllerConfigDecoder.decode(payload)
-        circuitNames.clear()
-        circuitNames.putAll(decoded.circuitNamesById)
+        if (decoded.circuitCount > 0 || decoded.circuitNamesById.isNotEmpty()) {
+            circuitNames.clear()
+            circuitNames.putAll(decoded.circuitNamesById)
+        }
+        val isC = decoded.isCelsius
+        if (isC != null) {
+            learnedConfiguredUnit.set(
+                if (isC) TemperatureUnit.CELSIUS else TemperatureUnit.FAHRENHEIT
+            )
+        }
     }
 
     suspend fun setCircuitState(circuitId: Int, on: Boolean) = withContext(Dispatchers.IO) {

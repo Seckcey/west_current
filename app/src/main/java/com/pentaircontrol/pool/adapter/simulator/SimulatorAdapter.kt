@@ -23,6 +23,7 @@ import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.SystemCapabilities
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
+import com.pentaircontrol.pool.domain.TemperatureUnitSource
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -397,7 +398,8 @@ class SimulatorAdapter(
                     lightPrograms = lights.map { it.id }.toSet(),
                     lightTargets = targets.map { it.id }.toSet()
                 ),
-                temperatureUnit = unit
+                temperatureUnit = unit,
+                temperatureUnitSource = TemperatureUnitSource.ADAPTER
             )
         }
     }

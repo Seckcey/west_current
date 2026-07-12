@@ -44,6 +44,7 @@ import com.pentaircontrol.pool.domain.CommandReceipt
 import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.TemperatureUnit
+import com.pentaircontrol.pool.domain.TemperatureUnitSource
 import com.pentaircontrol.pool.ui.components.rememberNowMs
 import com.pentaircontrol.pool.ui.presentation.lastUpdatedText
 import com.pentaircontrol.pool.ui.presentation.summarizeConnection
@@ -105,7 +106,7 @@ fun SettingsScreen(
             }
         }
 
-        // Temperature units (per-controller; never inferred)
+        // Temperature units — controller-reported is authoritative
         SettingsCard(title = "Temperature") {
             when {
                 site == null -> Text(
@@ -113,6 +114,44 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                site.temperatureUnitSource == TemperatureUnitSource.CONTROLLER &&
+                    site.temperatureUnit != TemperatureUnit.UNKNOWN -> {
+                    Text(
+                        "Temperatures are shown in ${
+                            if (site.temperatureUnit == TemperatureUnit.CELSIUS) "Celsius (°C)"
+                            else "Fahrenheit (°F)"
+                        }.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Reported by your pool controller.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    TextButton(
+                        onClick = onForgetSavedUnit,
+                        modifier = Modifier.padding(top = 8.dp)
+                    ) {
+                        Text("Forget saved temperature scale")
+                    }
+                    Text(
+                        "Removes only a remembered fallback for this controller. " +
+                            "The scale reported by the equipment stays in use.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                site.temperatureUnitSource == TemperatureUnitSource.ADAPTER &&
+                    site.temperatureUnit != TemperatureUnit.UNKNOWN -> {
+                    Text(
+                        "Simulator temperatures use ${
+                            if (site.temperatureUnit == TemperatureUnit.CELSIUS) "Celsius (°C)"
+                            else "Fahrenheit (°F)"
+                        } for this profile.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
                 site.temperatureUnit == TemperatureUnit.UNKNOWN -> {
                     Text(
                         "Confirm °F or °C for this controller. WestCurrent saves your choice " +
@@ -124,12 +163,19 @@ fun SettingsScreen(
                     TemperatureUnitCard(onConfirmUnit)
                 }
                 else -> {
+                    // Saved / session fallback
                     Text(
                         "Temperatures for this controller are shown in ${
                             if (site.temperatureUnit == TemperatureUnit.CELSIUS) "Celsius (°C)"
                             else "Fahrenheit (°F)"
                         }.",
                         style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Remembered for this controller.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp)
                     )
                     Text(
                         "Change scale",
@@ -145,7 +191,7 @@ fun SettingsScreen(
                     }
                     Text(
                         "Removes only this controller's saved scale. " +
-                            "You will be asked again next time.",
+                            "You will be asked again next time unless the controller reports one.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -243,7 +289,10 @@ fun SettingsScreen(
                         DiagnosticRow("Connection", summary.technicalDetail)
                         DiagnosticRow("Data source", site?.source?.name ?: "—")
                         DiagnosticRow("Controller", site?.controllerVersion ?: "—")
-                        DiagnosticRow("Temperature unit", site?.temperatureUnit?.name ?: "—")
+                        DiagnosticRow(
+                            "Temperature unit",
+                            site?.let { "${it.temperatureUnit.name} (${it.temperatureUnitSource.name})" } ?: "—"
+                        )
                         DiagnosticRow(
                             "Bodies / circuits / programs",
                             site?.let {
