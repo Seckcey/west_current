@@ -16,10 +16,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Air
+import androidx.compose.material.icons.filled.HotTub
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.WaterDrop
-import androidx.compose.material.icons.filled.HotTub
 import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -35,18 +35,22 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pentaircontrol.pool.data.BodyStatus
-import com.pentaircontrol.pool.data.PoolStatus
+import com.pentaircontrol.pool.domain.BodyKind
+import com.pentaircontrol.pool.domain.BodyState
+import com.pentaircontrol.pool.domain.ConnectionStatus
+import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.ui.theme.PoolAccent
 import com.pentaircontrol.pool.ui.theme.PoolAqua
 import com.pentaircontrol.pool.ui.theme.PoolCard
 import com.pentaircontrol.pool.ui.theme.PoolDeep
 import com.pentaircontrol.pool.ui.theme.PoolMid
-import com.pentaircontrol.pool.ui.theme.PoolTeal
 import com.pentaircontrol.pool.ui.theme.PoolWarm
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
-fun DashboardScreen(status: PoolStatus) {
+fun DashboardScreen(site: SiteSnapshot, connection: ConnectionStatus) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -54,17 +58,43 @@ fun DashboardScreen(status: PoolStatus) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        if (status.isDemo) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = PoolTeal.copy(alpha = 0.35f)),
-                shape = RoundedCornerShape(12.dp)
-            ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = PoolCard),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
                 Text(
-                    "Demo mode — changes stay on this device only",
-                    modifier = Modifier.padding(12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PoolAqua
+                    "Connection: ${connection.displayLabel}",
+                    fontWeight = FontWeight.SemiBold,
+                    color = PoolAccent
                 )
+                Text(
+                    "Last updated: ${formatTime(site.asOfMs)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        if (site.bodies.isEmpty()) {
+            Text(
+                "No water bodies reported for this system.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                site.bodies.take(2).forEach { body ->
+                    val icon = when (body.kind) {
+                        BodyKind.SPA -> Icons.Default.HotTub
+                        else -> Icons.Default.Waves
+                    }
+                    val accent = if (body.kind == BodyKind.SPA) PoolWarm else PoolAccent
+                    BodyCard(body, icon, accent, Modifier.weight(1f))
+                }
             }
         }
 
@@ -72,64 +102,42 @@ fun DashboardScreen(status: PoolStatus) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            BodyCard(
-                body = status.pool,
-                icon = Icons.Default.Waves,
-                accent = PoolAccent,
-                modifier = Modifier.weight(1f)
+            StatChip(
+                Icons.Default.Air,
+                "Air",
+                site.airTemp?.format() ?: "—",
+                Modifier.weight(1f)
             )
-            BodyCard(
-                body = status.spa,
-                icon = Icons.Default.HotTub,
-                accent = PoolWarm,
-                modifier = Modifier.weight(1f)
+            StatChip(
+                Icons.Default.LocalFireDepartment,
+                "Running",
+                "${site.activeCircuitCount}",
+                Modifier.weight(1f)
             )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            StatChip(
-                icon = Icons.Default.Air,
-                label = "Air",
-                value = "${status.airTemp}°",
-                modifier = Modifier.weight(1f)
-            )
-            StatChip(
-                icon = Icons.Default.LocalFireDepartment,
-                label = "Active",
-                value = "${status.activeCircuitCount}",
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        if (status.pH != null || status.orp != null || status.saltPpm != null) {
+        val chem = site.chemistry
+        if (chem.pH != null || chem.orp != null || chem.saltPpm != null) {
             Text(
                 "Water chemistry",
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(top = 4.dp)
+                fontWeight = FontWeight.SemiBold
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                status.pH?.let {
+                chem.pH?.let {
                     ChemCard("pH", String.format("%.1f", it), Icons.Default.Science, Modifier.weight(1f))
                 }
-                status.orp?.let {
+                chem.orp?.let {
                     ChemCard("ORP", "$it mV", Icons.Default.WaterDrop, Modifier.weight(1f))
                 }
-                status.saltPpm?.let {
+                chem.saltPpm?.let {
                     ChemCard("Salt", "$it ppm", Icons.Default.WaterDrop, Modifier.weight(1f))
                 }
             }
         }
 
-        Text(
-            "Circuits",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold
-        )
-        status.circuits.take(8).forEach { circuit ->
+        Text("Equipment", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        site.circuits.take(8).forEach { circuit ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -146,7 +154,7 @@ fun DashboardScreen(status: PoolStatus) {
                         )
                 )
                 Text(
-                    circuit.name,
+                    circuit.displayName,
                     modifier = Modifier.padding(start = 12.dp).weight(1f),
                     fontWeight = FontWeight.Medium
                 )
@@ -159,7 +167,7 @@ fun DashboardScreen(status: PoolStatus) {
             }
         }
 
-        status.version?.let {
+        site.controllerVersion?.let {
             Text(
                 "Controller: $it",
                 style = MaterialTheme.typography.bodySmall,
@@ -168,9 +176,9 @@ fun DashboardScreen(status: PoolStatus) {
             )
         }
 
-        if (status.freezeMode) {
+        if (site.freezeMode) {
             Text(
-                "⚠ Freeze protection active",
+                "Freeze protection active",
                 color = PoolWarm,
                 fontWeight = FontWeight.Bold
             )
@@ -180,7 +188,7 @@ fun DashboardScreen(status: PoolStatus) {
 
 @Composable
 private fun BodyCard(
-    body: BodyStatus,
+    body: BodyState,
     icon: ImageVector,
     accent: Color,
     modifier: Modifier = Modifier
@@ -193,29 +201,29 @@ private fun BodyCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.linearGradient(listOf(PoolCard, PoolMid.copy(alpha = 0.7f)))
-                )
+                .background(Brush.linearGradient(listOf(PoolCard, PoolMid.copy(alpha = 0.7f))))
                 .padding(16.dp)
         ) {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
                     Text(
-                        body.name,
+                        body.displayName,
                         modifier = Modifier.padding(start = 8.dp),
                         fontWeight = FontWeight.SemiBold
                     )
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
-                    "${body.currentTemp}°",
+                    body.currentTemp?.format() ?: "—",
                     fontSize = 40.sp,
                     fontWeight = FontWeight.Bold,
                     color = accent
                 )
+                val set = body.heatSetPoint?.let { "Set ${it.format()}" } ?: "No setpoint"
+                val mode = body.heatMode?.label ?: "No heat"
                 Text(
-                    "Set ${body.heatSetPoint}° · ${body.heatMode.label}",
+                    "$set · $mode",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -228,23 +236,15 @@ private fun BodyCard(
 }
 
 @Composable
-private fun StatChip(
-    icon: ImageVector,
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier
-) {
+private fun StatChip(icon: ImageVector, label: String, value: String, modifier: Modifier = Modifier) {
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = PoolCard)
     ) {
-        Row(
-            Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, contentDescription = null, tint = PoolAccent)
-            Column(Modifier.padding(start = 12.dp)) {
+            Column(modifier = Modifier.padding(start = 12.dp)) {
                 Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(value, fontWeight = FontWeight.Bold, fontSize = 20.sp)
             }
@@ -253,21 +253,19 @@ private fun StatChip(
 }
 
 @Composable
-private fun ChemCard(
-    label: String,
-    value: String,
-    icon: ImageVector,
-    modifier: Modifier = Modifier
-) {
+private fun ChemCard(label: String, value: String, icon: ImageVector, modifier: Modifier = Modifier) {
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = PoolDeep.copy(alpha = 0.5f))
     ) {
-        Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(modifier = Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(icon, contentDescription = null, tint = PoolAqua, modifier = Modifier.size(18.dp))
             Text(value, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
             Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
+
+private fun formatTime(ms: Long): String =
+    SimpleDateFormat("MMM d, h:mm:ss a", Locale.getDefault()).format(Date(ms))

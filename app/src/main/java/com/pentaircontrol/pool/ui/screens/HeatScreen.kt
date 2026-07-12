@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -22,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -29,9 +31,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pentaircontrol.pool.data.BodyStatus
-import com.pentaircontrol.pool.data.HeatMode
-import com.pentaircontrol.pool.data.PoolStatus
+import com.pentaircontrol.pool.domain.BodyId
+import com.pentaircontrol.pool.domain.BodyState
+import com.pentaircontrol.pool.domain.HeatMode
+import com.pentaircontrol.pool.domain.SiteSnapshot
+import com.pentaircontrol.pool.domain.Temperature
+import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.ui.theme.PoolAccent
 import com.pentaircontrol.pool.ui.theme.PoolCard
 import com.pentaircontrol.pool.ui.theme.PoolDeep
@@ -40,10 +45,16 @@ import com.pentaircontrol.pool.ui.theme.PoolWarm
 
 @Composable
 fun HeatScreen(
-    status: PoolStatus,
-    onSetPoint: (bodyId: Int, temp: Int) -> Unit,
-    onHeatMode: (bodyId: Int, mode: HeatMode) -> Unit
+    site: SiteSnapshot,
+    controlsEnabled: Boolean,
+    onSetPoint: (BodyId, Temperature) -> Unit,
+    onHeatMode: (BodyId, HeatMode) -> Unit,
+    onConfirmUnit: (TemperatureUnit) -> Unit = {}
 ) {
+    val heatBodies = site.bodies.filter { it.supportsHeat }
+    val unitKnown = site.temperatureUnit != TemperatureUnit.UNKNOWN
+    val heatEnabled = controlsEnabled && unitKnown
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -51,38 +62,82 @@ fun HeatScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        BodyHeatCard(
-            body = status.pool,
-            accent = PoolAccent,
-            onSetPoint = { onSetPoint(0, it) },
-            onHeatMode = { onHeatMode(0, it) }
-        )
-        BodyHeatCard(
-            body = status.spa,
-            accent = PoolWarm,
-            onSetPoint = { onSetPoint(1, it) },
-            onHeatMode = { onHeatMode(1, it) }
-        )
+        if (!controlsEnabled) {
+            Text(
+                "Controls paused — showing last known heat state.",
+                color = PoolWarm,
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+        if (!unitKnown) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = PoolCard),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Confirm temperature unit",
+                        fontWeight = FontWeight.Bold,
+                        color = PoolWarm
+                    )
+                    Text(
+                        "This controller did not report °F or °C. Choose the scale used by your " +
+                            "equipment for this session. WestCurrent will not guess from locale or values.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { onConfirmUnit(TemperatureUnit.FAHRENHEIT) }) {
+                            Text("Use °F")
+                        }
+                        OutlinedButton(onClick = { onConfirmUnit(TemperatureUnit.CELSIUS) }) {
+                            Text("Use °C")
+                        }
+                    }
+                }
+            }
+        }
+        if (heatBodies.isEmpty()) {
+            Text(
+                "No heat-capable bodies on this system.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            heatBodies.forEach { body ->
+                BodyHeatCard(
+                    body = body,
+                    accent = if (body.kind.name == "SPA") PoolWarm else PoolAccent,
+                    enabled = heatEnabled &&
+                        body.id in site.capabilities.heatCapableBodies,
+                    onSetPoint = { onSetPoint(body.id, it) },
+                    onHeatMode = { onHeatMode(body.id, it) }
+                )
+            }
+        }
         Spacer(Modifier.height(24.dp))
     }
 }
 
 @Composable
 private fun BodyHeatCard(
-    body: BodyStatus,
+    body: BodyState,
     accent: androidx.compose.ui.graphics.Color,
-    onSetPoint: (Int) -> Unit,
+    enabled: Boolean,
+    onSetPoint: (Temperature) -> Unit,
     onHeatMode: (HeatMode) -> Unit
 ) {
+    val setPoint = body.heatSetPoint
+        ?: Temperature(80, body.currentTemp?.unit ?: TemperatureUnit.UNKNOWN)
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = PoolCard)
     ) {
-        Column(Modifier.padding(18.dp)) {
+        Column(modifier = Modifier.padding(18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    body.name,
+                    body.displayName,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     color = accent
@@ -94,7 +149,7 @@ private fun BodyHeatCard(
             }
 
             Text(
-                "Current ${body.currentTemp}°",
+                "Current ${body.currentTemp?.format() ?: "—"} · reported setpoint ${setPoint.format()}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
@@ -106,20 +161,26 @@ private fun BodyHeatCard(
                 modifier = Modifier.padding(vertical = 8.dp)
             ) {
                 IconButton(
-                    onClick = { onSetPoint(body.heatSetPoint - 1) },
+                    onClick = {
+                        onSetPoint(setPoint.copy(value = setPoint.value - 1))
+                    },
+                    enabled = enabled,
                     colors = IconButtonDefaults.iconButtonColors(containerColor = PoolDeep)
                 ) {
                     Icon(Icons.Default.Remove, contentDescription = "Decrease")
                 }
                 Text(
-                    "${body.heatSetPoint}°",
+                    setPoint.format(),
                     fontSize = 36.sp,
                     fontWeight = FontWeight.Bold,
                     color = accent,
                     modifier = Modifier.padding(horizontal = 20.dp)
                 )
                 IconButton(
-                    onClick = { onSetPoint(body.heatSetPoint + 1) },
+                    onClick = {
+                        onSetPoint(setPoint.copy(value = setPoint.value + 1))
+                    },
+                    enabled = enabled,
                     colors = IconButtonDefaults.iconButtonColors(containerColor = PoolDeep)
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "Increase")
@@ -137,6 +198,7 @@ private fun BodyHeatCard(
                         FilterChip(
                             selected = body.heatMode == mode,
                             onClick = { onHeatMode(mode) },
+                            enabled = enabled,
                             label = { Text(mode.label, fontSize = 12.sp) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PoolTeal,
@@ -150,6 +212,7 @@ private fun BodyHeatCard(
                         FilterChip(
                             selected = body.heatMode == mode,
                             onClick = { onHeatMode(mode) },
+                            enabled = enabled,
                             label = { Text(mode.label, fontSize = 12.sp) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PoolTeal,

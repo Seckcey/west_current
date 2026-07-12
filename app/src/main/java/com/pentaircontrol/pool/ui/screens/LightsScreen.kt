@@ -19,7 +19,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pentaircontrol.pool.data.LightCommand
+import com.pentaircontrol.pool.domain.LightActionCategory
+import com.pentaircontrol.pool.domain.LightProgram
+import com.pentaircontrol.pool.domain.LightProgramId
+import com.pentaircontrol.pool.domain.LightTargetId
 import com.pentaircontrol.pool.ui.theme.PoolAccent
 import com.pentaircontrol.pool.ui.theme.PoolAqua
 import com.pentaircontrol.pool.ui.theme.PoolCard
@@ -28,19 +31,33 @@ import com.pentaircontrol.pool.ui.theme.PoolTeal
 import com.pentaircontrol.pool.ui.theme.PoolWarm
 
 @Composable
-fun LightsScreen(onCommand: (LightCommand) -> Unit) {
+fun LightsScreen(
+    programs: List<LightProgram>,
+    controlsEnabled: Boolean,
+    onProgram: (LightProgramId, LightTargetId) -> Unit
+) {
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text(
-            "Color lights",
+            "Lights",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold
         )
         Text(
-            "Sends IntelliBrite / color-light show commands to the controller.",
+            if (programs.isEmpty()) {
+                "No light programs available from the active adapter."
+            } else if (controlsEnabled) {
+                "Programs and targets come from the connected system. " +
+                    "Light actions are sent but not confirmed as applied — " +
+                    "this controller does not report the active program."
+            } else {
+                "Controls paused — connection is not live."
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
         )
+
+        if (programs.isEmpty()) return
 
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
@@ -49,32 +66,35 @@ fun LightsScreen(onCommand: (LightCommand) -> Unit) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxSize()
         ) {
-            items(LightCommand.entries) { cmd ->
-                val colors = when (cmd) {
-                    LightCommand.ALL_OFF -> ButtonDefaults.buttonColors(
+            items(programs, key = { it.id.value }) { program ->
+                val colors = when (program.category) {
+                    LightActionCategory.OFF -> ButtonDefaults.buttonColors(
                         containerColor = PoolDeep,
                         contentColor = MaterialTheme.colorScheme.onSurface
                     )
-                    LightCommand.ALL_ON, LightCommand.WHITE -> ButtonDefaults.buttonColors(
+                    LightActionCategory.ON -> ButtonDefaults.buttonColors(
                         containerColor = PoolAccent,
                         contentColor = PoolDeep
                     )
-                    LightCommand.PARTY, LightCommand.ROMANCE, LightCommand.SUNSET ->
+                    LightActionCategory.SET_PROGRAM -> ButtonDefaults.buttonColors(
+                        containerColor = PoolTeal,
+                        contentColor = PoolAqua
+                    )
+                    LightActionCategory.HOLD, LightActionCategory.RECALL ->
                         ButtonDefaults.buttonColors(containerColor = PoolWarm, contentColor = PoolDeep)
-                    LightCommand.BLUE, LightCommand.CARIBBEAN, LightCommand.ROYAL ->
-                        ButtonDefaults.buttonColors(containerColor = PoolTeal, contentColor = PoolAqua)
                     else -> ButtonDefaults.buttonColors(
                         containerColor = PoolCard,
                         contentColor = MaterialTheme.colorScheme.onSurface
                     )
                 }
                 Button(
-                    onClick = { onCommand(cmd) },
+                    onClick = { onProgram(program.id, program.targetId) },
+                    enabled = controlsEnabled,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
                     colors = colors
                 ) {
-                    Text(cmd.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(program.displayName, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
