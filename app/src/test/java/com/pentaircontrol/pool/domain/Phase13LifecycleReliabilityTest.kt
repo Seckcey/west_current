@@ -90,6 +90,7 @@ class Phase13LifecycleReliabilityTest {
         assertFalse(s.isPollingActive())
         assertFalse(s.isReconnectInFlight())
         assertNull(s.activeConnectionTargetForTest())
+        s.awaitCleanupIdle()
         assertTrue(first.disconnectCount >= 1)
         assertEquals(ConnectionStatus.Disconnected, s.connection.value)
         // repeated close safe

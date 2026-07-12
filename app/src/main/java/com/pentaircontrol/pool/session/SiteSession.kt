@@ -25,43 +25,39 @@ import com.pentaircontrol.pool.domain.SystemCapabilities
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.settings.AppPreferencesStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Application session: owns active adapter, last-known snapshot, connection presentation,
  * and command orchestration.
  *
- * ## Lifecycle (Phase 1.3)
+ * ## Lifecycle (Phase 1.4)
  * Construct with a scope owned by the caller (typically [androidx.lifecycle.viewModelScope]).
- * Call [close] when that owner is cleared — idempotent, cancels poll/reconnect, disconnects
- * the adapter, clears in-memory credentials/target/unit, and rejects further activity.
+ * [close] is **non-blocking**: it synchronously invalidates the session and schedules
+ * best-effort adapter disposal on [cleanup] without blocking the caller thread.
  *
- * ## Bounded reconnection
- * After [ReconnectPolicy.failuresBeforeReconnect] consecutive refresh failures:
- * 1. Mark [ConnectionStatus.Reconnecting]
- * 2. Disconnect failed adapter
- * 3. Create fresh adapter + [PoolSystemAdapter.connect]
- * 4. Install only after success + status snapshot; reapply session temperature unit
- * 5. Resume polling; preserve last-known site
+ * ## Connection generation
+ * A monotonic [connectionGeneration] is bumped on disconnect, close, and new-target connect.
+ * Reconnect/retry cycles capture the generation and refuse to install if it no longer matches.
  *
- * Production timing: [ReconnectPolicy.PRODUCTION]. Tests inject [ReconnectPolicy.FAST_TEST].
- * After exhaustion: [ConnectionFailed] with last-known data; user may call [retryConnection]
- * while the in-memory target remains (not an infinite background loop).
+ * ## Reconnect / retry ownership
+ * Automatic reconnect and explicit retry share one [reconnectJob] + single-flight flag.
+ * Disconnect/close cancel that job so stale connects cannot install.
  */
 class SiteSession(
     private val scope: CoroutineScope,
@@ -71,36 +67,42 @@ class SiteSession(
     private val orchestrator: CommandOrchestrator = CommandOrchestrator(),
     private val pollIntervalMs: Long = 5_000L,
     private val reconnectPolicy: ReconnectPolicy = ReconnectPolicy.PRODUCTION,
-    private val instrumentation: ReconnectInstrumentation = ReconnectInstrumentation.NOOP
+    private val instrumentation: ReconnectInstrumentation = ReconnectInstrumentation.NOOP,
+    private val cleanup: AdapterCleanupScheduler = AdapterCleanupScheduler()
 ) {
-    private val mutex = Mutex()
-    private var adapter: PoolSystemAdapter? = null
+    private val installMutex = Mutex()
+    private val adapterRef = AtomicReference<PoolSystemAdapter?>(null)
     private var pollJob: Job? = null
+    /** Owns both automatic reconnect and explicit retry. */
     private var reconnectJob: Job? = null
     private val reconnectInFlight = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+
+    /**
+     * Monotonic generation. Bumped on disconnect, close, and new connection target selection.
+     * Install only when the cycle's captured generation still matches.
+     */
+    private val connectionGeneration = AtomicInteger(0)
+
     private var lastLivePath: ConnectionPath = ConnectionPath.UNKNOWN
 
     /** In-memory only — never persisted. Cleared on disconnect/close. */
-    private var activeTarget: AdapterConnectionTarget? = null
-    private var activeFactory: (() -> PoolSystemAdapter)? = null
+    private val activeTargetRef = AtomicReference<AdapterConnectionTarget?>(null)
+    private val activeFactoryRef = AtomicReference<(() -> PoolSystemAdapter)?>(null)
     private var consecutiveRefreshFailures: Int = 0
 
     /**
      * User-confirmed temperature unit for the **current** connection session.
      * Survives reconnect to the same target; cleared on disconnect, close, or new target.
-     * Never persisted.
      */
-    private var confirmedTemperatureUnit: TemperatureUnit? = null
+    private val confirmedTemperatureUnit = AtomicReference<TemperatureUnit?>(null)
 
-    /** Attempt counter for the current automatic reconnect cycle (tests). */
     private val lastReconnectAttempts = AtomicInteger(0)
 
     private val _connection = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
     val connection: StateFlow<ConnectionStatus> = _connection.asStateFlow()
 
     private val _site = MutableStateFlow<SiteSnapshot?>(null)
-    /** Last known reported site state — preserved across temporary failures and reconnect. */
     val site: StateFlow<SiteSnapshot?> = _site.asStateFlow()
 
     private val _gateways = MutableStateFlow<List<DiscoveredGateway>>(emptyList())
@@ -117,7 +119,6 @@ class SiteSession(
     private val _pendingConfirmation = MutableStateFlow<PendingHeatConfirmation?>(null)
     val pendingConfirmation: StateFlow<PendingHeatConfirmation?> = _pendingConfirmation.asStateFlow()
 
-    /** True when automatic reconnect is exhausted but an in-memory target remains for retry. */
     private val _canRetryConnection = MutableStateFlow(false)
     val canRetryConnection: StateFlow<Boolean> = _canRetryConnection.asStateFlow()
 
@@ -134,32 +135,25 @@ class SiteSession(
     fun isClosed(): Boolean = closed.get()
 
     /**
-     * Idempotent session teardown. Safe from [androidx.lifecycle.ViewModel.onCleared]
-     * after [scope] cancellation: cancels jobs first, then disconnects under [NonCancellable].
+     * Idempotent, **non-blocking** teardown for [androidx.lifecycle.ViewModel.onCleared].
+     *
+     * Synchronously: marks closed, bumps generation, cancels poll/reconnect/retry,
+     * clears credentials/target/unit/receipts, detaches adapter reference, publishes Disconnected.
+     * Does **not** wait on mutex, network, or adapter disconnect.
+     * Best-effort [PoolSystemAdapter.disconnect] runs asynchronously via [cleanup].
      */
     fun close() {
         if (!closed.compareAndSet(false, true)) return
-        pollJob?.cancel()
-        pollJob = null
-        reconnectJob?.cancel()
-        reconnectJob = null
-        reconnectInFlight.set(false)
+        invalidateGeneration()
+        cancelPoll()
+        cancelReconnectOwned()
         _canRetryConnection.value = false
-        runBlocking {
-            withContext(NonCancellable) {
-                mutex.withLock {
-                    try {
-                        adapter?.disconnect()
-                    } catch (_: Exception) {
-                    }
-                    adapter = null
-                    clearCredentialsLocked()
-                    orchestrator.clear()
-                    _connection.value = ConnectionStatus.Disconnected
-                    _pendingConfirmation.value = null
-                }
-            }
-        }
+        val old = adapterRef.getAndSet(null)
+        clearCredentialsSync()
+        orchestrator.clear()
+        _pendingConfirmation.value = null
+        _connection.value = ConnectionStatus.Disconnected
+        cleanup.scheduleDisconnect(old)
     }
 
     suspend fun discoverLocal() {
@@ -203,7 +197,6 @@ class SiteSession(
         connectLocal(gw, password)
     }
 
-    /** Remote ScreenLogic connect. System code and password are **not** written to preferences. */
     suspend fun connectRemote(systemCode: String, password: String = "") {
         connect(
             ScreenLogicRemoteTarget(systemCode.trim(), password),
@@ -218,7 +211,6 @@ class SiteSession(
         )
     }
 
-    /** Test hook: inject factory so reconnect creates new instances. */
     suspend fun connectWithFactory(
         target: AdapterConnectionTarget,
         factory: () -> PoolSystemAdapter
@@ -239,99 +231,95 @@ class SiteSession(
             _lastError.value = CLOSED_MESSAGE
             return
         }
-        mutex.withLock {
-            if (closed.get()) return@withLock
-            cancelReconnectLocked()
-            stopPollingLocked()
-            try {
-                adapter?.disconnect()
-            } catch (_: Exception) {
-            }
-            adapter = null
-            orchestrator.clear()
-            _lastError.value = null
-            _lastReject.value = null
-            _canRetryConnection.value = false
-            consecutiveRefreshFailures = 0
-            // New target (or re-connect) starts a new session unit context.
-            clearConfirmedUnitLocked()
-            activeTarget = target
-            activeFactory = factory
-            _connection.value = ConnectionStatus.Connecting
-            instrumentation.onAdapterCreated()
-            val newAdapter = factory()
-            try {
-                instrumentation.onConnectCall()
-                newAdapter.connect(target)
-                var snap = newAdapter.snapshot.value ?: newAdapter.refresh()
-                snap = applyConfirmedUnitIfPresent(newAdapter, snap)
+
+        // New target selection: invalidate any in-flight reconnect/retry for prior generation.
+        val gen = invalidateGeneration()
+        cancelPoll()
+        cancelReconnectOwned()
+        val previous = adapterRef.getAndSet(null)
+        cleanup.scheduleDisconnect(previous)
+
+        orchestrator.clear()
+        _lastError.value = null
+        _lastReject.value = null
+        _canRetryConnection.value = false
+        consecutiveRefreshFailures = 0
+        // New target starts a new unit context (do not inherit prior system's unit).
+        confirmedTemperatureUnit.set(null)
+        activeTargetRef.set(target)
+        activeFactoryRef.set(factory)
+        _connection.value = ConnectionStatus.Connecting
+
+        instrumentation.onAdapterCreated()
+        val newAdapter = factory()
+        try {
+            instrumentation.onConnectCall()
+            newAdapter.connect(target)
+            var snap = newAdapter.snapshot.value ?: newAdapter.refresh()
+            snap = applyConfirmedUnitIfPresent(newAdapter, snap)
+            if (!tryInstallAdapter(gen, target, newAdapter, snap)) {
+                cleanup.scheduleDisconnect(newAdapter)
                 if (closed.get()) {
-                    try {
-                        newAdapter.disconnect()
-                    } catch (_: Exception) {
-                    }
-                    return@withLock
-                }
-                adapter = newAdapter
-                _site.value = snap
-                lastLivePath = target.path
-                _connection.value = newAdapter.connection.value
-                startPollingLocked()
-            } catch (e: Exception) {
-                adapter = null
-                // Do not put password-bearing target into error text.
-                val status = newAdapter.connection.value
-                _connection.value = when (status) {
-                    is ConnectionStatus.AuthenticationRequired -> status
-                    is ConnectionStatus.ConnectionFailed -> status
-                    else -> ConnectionStatus.ConnectionFailed(
-                        e.message ?: "Connection failed"
+                    _connection.value = ConnectionStatus.Disconnected
+                } else if (connectionGeneration.get() != gen) {
+                    // Superseded by disconnect/close/another connect — leave their state.
+                } else {
+                    _connection.value = ConnectionStatus.ConnectionFailed(
+                        "Connection was canceled."
                     )
                 }
-                _lastError.value = e.message
+                return
             }
+        } catch (e: Exception) {
+            cleanup.scheduleDisconnect(newAdapter)
+            if (closed.get() || connectionGeneration.get() != gen) return
+            val status = newAdapter.connection.value
+            _connection.value = when (status) {
+                is ConnectionStatus.AuthenticationRequired -> status
+                is ConnectionStatus.ConnectionFailed -> status
+                else -> ConnectionStatus.ConnectionFailed(
+                    e.message ?: "Connection failed"
+                )
+            }
+            _lastError.value = e.message
         }
     }
 
-    /**
-     * Confirm temperature unit for the current connection session (in-memory only).
-     * Survives automatic/manual reconnect to the **same** target.
-     */
     fun confirmSessionTemperatureUnit(unit: TemperatureUnit) {
         if (closed.get()) return
         if (unit == TemperatureUnit.UNKNOWN) return
-        confirmedTemperatureUnit = unit
-        val a = adapter
+        confirmedTemperatureUnit.set(unit)
+        val a = adapterRef.get()
         if (a is ScreenLogicAdapter) {
             a.confirmTemperatureUnit(unit)
         }
         _site.value = _site.value?.withConfirmedUnit(unit)
     }
 
-    fun sessionConfirmedTemperatureUnit(): TemperatureUnit? = confirmedTemperatureUnit
+    fun sessionConfirmedTemperatureUnit(): TemperatureUnit? = confirmedTemperatureUnit.get()
 
+    /**
+     * Invalidates the current generation, cancels reconnect/retry, stops poll,
+     * clears credentials. Adapter dispose is asynchronous.
+     */
     suspend fun disconnect() {
         if (closed.get()) return
-        mutex.withLock {
-            cancelReconnectLocked()
-            stopPollingLocked()
-            try {
-                adapter?.disconnect()
-            } catch (_: Exception) {
-            }
-            adapter = null
-            clearCredentialsLocked()
-            consecutiveRefreshFailures = 0
-            orchestrator.clear()
-            _canRetryConnection.value = false
-            _connection.value = ConnectionStatus.Disconnected
-        }
+        invalidateGeneration()
+        cancelPoll()
+        cancelReconnectOwned()
+        val old = adapterRef.getAndSet(null)
+        clearCredentialsSync()
+        consecutiveRefreshFailures = 0
+        orchestrator.clear()
+        _canRetryConnection.value = false
+        _pendingConfirmation.value = null
+        _connection.value = ConnectionStatus.Disconnected
+        cleanup.scheduleDisconnect(old)
     }
 
     /**
-     * User-triggered retry after a bounded reconnect cycle exhausted.
-     * Reuses the in-memory target/password while still available. Single-flight.
-     * Does not run forever in the background.
+     * Explicit retry after automatic reconnect exhaustion.
+     * Shares [reconnectJob] with automatic reconnect (single-flight, cancelable by disconnect/close).
      */
     suspend fun retryConnection(): Boolean {
         if (closed.get()) {
@@ -341,38 +329,56 @@ class SiteSession(
         if (!reconnectInFlight.compareAndSet(false, true)) {
             return false
         }
-        return try {
-            val target = activeTarget
-            val factory = activeFactory
-            if (target == null || factory == null) {
-                _lastError.value = "No saved connection for retry. Connect again."
-                _canRetryConnection.value = false
-                return false
-            }
-            _canRetryConnection.value = false
-            _connection.value = ConnectionStatus.Reconnecting
-            instrumentation.onReconnectCycleStart()
-            try {
-                val ok = attemptConnectCycle(
-                    target = target,
-                    factory = factory,
-                    maxAttempts = reconnectPolicy.maxAttempts,
-                    recordAttempts = true
-                )
-                ok
-            } finally {
-                instrumentation.onReconnectCycleEnd()
-            }
-        } finally {
+        val target = activeTargetRef.get()
+        val factory = activeFactoryRef.get()
+        if (target == null || factory == null) {
             reconnectInFlight.set(false)
+            _lastError.value = "No saved connection for retry. Connect again."
+            _canRetryConnection.value = false
+            return false
+        }
+        val gen = connectionGeneration.get()
+        _canRetryConnection.value = false
+        _connection.value = ConnectionStatus.Reconnecting
+
+        val result = CompletableDeferred<Boolean>()
+        reconnectJob = scope.launch {
+            try {
+                instrumentation.onReconnectCycleStart()
+                try {
+                    val ok = attemptConnectCycle(
+                        target = target,
+                        factory = factory,
+                        generation = gen,
+                        maxAttempts = reconnectPolicy.maxAttempts,
+                        recordAttempts = true
+                    )
+                    result.complete(ok)
+                } finally {
+                    instrumentation.onReconnectCycleEnd()
+                }
+            } catch (e: CancellationException) {
+                result.complete(false)
+                throw e
+            } catch (_: Exception) {
+                result.complete(false)
+            } finally {
+                reconnectInFlight.set(false)
+            }
+        }
+        return try {
+            result.await()
+        } catch (_: CancellationException) {
+            false
         }
     }
 
     suspend fun refreshNow() {
         if (closed.get()) return
-        val a = adapter ?: return
+        val a = adapterRef.get() ?: return
         try {
             val snap = a.refresh()
+            if (closed.get()) return
             _site.value = applyConfirmedUnitIfPresent(a, snap)
             consecutiveRefreshFailures = 0
             _connection.value = a.connection.value
@@ -462,7 +468,7 @@ class SiteSession(
     }
 
     private suspend fun submit(command: DomainCommand): CommandOrchestrator.SubmitResult {
-        val a = adapter
+        val a = adapterRef.get()
         val result = orchestrator.submit(
             commandInput = command,
             connection = _connection.value,
@@ -484,24 +490,25 @@ class SiteSession(
         return result
     }
 
-    private fun startPollingLocked() {
+    private fun startPolling(forGeneration: Int) {
         if (closed.get()) return
-        stopPollingLocked()
+        cancelPoll()
         pollJob = scope.launch {
-            while (isActive && !closed.get()) {
+            while (isActive && !closed.get() && connectionGeneration.get() == forGeneration) {
                 delay(pollIntervalMs)
                 if (closed.get() || reconnectInFlight.get()) continue
+                if (connectionGeneration.get() != forGeneration) break
                 val status = _connection.value
                 if (status.isLiveConnected || status is ConnectionStatus.StaleOrDegraded) {
                     try {
-                        val a = adapter ?: continue
+                        val a = adapterRef.get() ?: continue
                         val snap = a.refresh()
-                        if (closed.get()) break
+                        if (closed.get() || connectionGeneration.get() != forGeneration) break
                         _site.value = applyConfirmedUnitIfPresent(a, snap)
                         consecutiveRefreshFailures = 0
                         _connection.value = a.connection.value
                     } catch (e: Exception) {
-                        if (!closed.get()) {
+                        if (!closed.get() && connectionGeneration.get() == forGeneration) {
                             handleRefreshFailure(e.message ?: "Lost equipment connection")
                         }
                     }
@@ -529,12 +536,19 @@ class SiteSession(
         if (!reconnectInFlight.compareAndSet(false, true)) {
             return
         }
+        val gen = connectionGeneration.get()
+        val target = activeTargetRef.get()
+        val factory = activeFactoryRef.get()
+        if (target == null || factory == null) {
+            reconnectInFlight.set(false)
+            return
+        }
         reconnectJob = scope.launch {
             try {
-                if (closed.get()) return@launch
+                if (closed.get() || connectionGeneration.get() != gen) return@launch
                 instrumentation.onReconnectCycleStart()
                 try {
-                    performBoundedReconnect()
+                    performBoundedReconnect(gen, target, factory)
                 } finally {
                     instrumentation.onReconnectCycleEnd()
                 }
@@ -544,57 +558,51 @@ class SiteSession(
         }
     }
 
-    private suspend fun performBoundedReconnect() {
-        if (closed.get()) return
-        val target = activeTarget
-        val factory = activeFactory
-        if (target == null || factory == null) {
-            _connection.value = ConnectionStatus.ConnectionFailed(
-                "Cannot reconnect: no in-memory connection target."
-            )
-            _canRetryConnection.value = false
-            return
-        }
+    private suspend fun performBoundedReconnect(
+        generation: Int,
+        target: AdapterConnectionTarget,
+        factory: () -> PoolSystemAdapter
+    ) {
+        if (closed.get() || connectionGeneration.get() != generation) return
+        if (activeTargetRef.get() !== target) return
 
         _connection.value = ConnectionStatus.Reconnecting
         _canRetryConnection.value = false
 
-        val failed = adapter
-        try {
-            failed?.disconnect()
-        } catch (_: Exception) {
-        }
-        mutex.withLock {
-            if (adapter === failed) adapter = null
-        }
+        // Detach failed adapter without bumping generation (same connection session).
+        val failed = adapterRef.getAndSet(null)
+        cleanup.scheduleDisconnect(failed)
 
         val ok = attemptConnectCycle(
             target = target,
             factory = factory,
+            generation = generation,
             maxAttempts = reconnectPolicy.maxAttempts,
             recordAttempts = true
         )
-        if (!ok && !closed.get()) {
-            _canRetryConnection.value = activeTarget != null && activeFactory != null
+        if (!ok && !closed.get() && connectionGeneration.get() == generation) {
+            _canRetryConnection.value =
+                activeTargetRef.get() != null && activeFactoryRef.get() != null
         }
     }
 
     /**
-     * @return true if a live adapter was installed
+     * @return true if a live adapter was installed for [generation]
      */
     private suspend fun attemptConnectCycle(
         target: AdapterConnectionTarget,
         factory: () -> PoolSystemAdapter,
+        generation: Int,
         maxAttempts: Int,
         recordAttempts: Boolean
     ): Boolean {
         var lastError: String? = null
         var attempts = 0
         for (attempt in 0 until maxAttempts) {
-            if (closed.get()) return false
+            if (!isGenerationLive(generation, target)) return false
             val delayMs = reconnectPolicy.delayBeforeAttempt(attempt)
             if (delayMs > 0) delay(delayMs)
-            if (closed.get()) return false
+            if (!isGenerationLive(generation, target)) return false
             attempts++
             _connection.value = ConnectionStatus.Reconnecting
             instrumentation.onAdapterCreated()
@@ -604,44 +612,22 @@ class SiteSession(
                 fresh.connect(target)
                 var snap = fresh.snapshot.value ?: fresh.refresh()
                 snap = applyConfirmedUnitIfPresent(fresh, snap)
-                if (closed.get()) {
-                    try {
-                        fresh.disconnect()
-                    } catch (_: Exception) {
-                    }
+                if (!tryInstallAdapter(generation, target, fresh, snap)) {
+                    cleanup.scheduleDisconnect(fresh)
                     return false
-                }
-                mutex.withLock {
-                    if (closed.get()) {
-                        try {
-                            fresh.disconnect()
-                        } catch (_: Exception) {
-                        }
-                        return false
-                    }
-                    adapter = fresh
-                    _site.value = snap
-                    consecutiveRefreshFailures = 0
-                    lastLivePath = target.path
-                    _connection.value = fresh.connection.value
-                    _canRetryConnection.value = false
-                    instrumentation.onSuccessfulInstall()
-                    if (pollJob?.isActive != true) {
-                        startPollingLocked()
-                    }
                 }
                 if (recordAttempts) lastReconnectAttempts.set(attempts)
                 return true
+            } catch (e: CancellationException) {
+                cleanup.scheduleDisconnect(fresh)
+                throw e
             } catch (e: Exception) {
                 lastError = e.message
-                try {
-                    fresh.disconnect()
-                } catch (_: Exception) {
-                }
+                cleanup.scheduleDisconnect(fresh)
             }
         }
         if (recordAttempts) lastReconnectAttempts.set(attempts)
-        if (!closed.get()) {
+        if (isGenerationLive(generation, target)) {
             _connection.value = ConnectionStatus.ConnectionFailed(
                 "Reconnection failed after $maxAttempts attempts" +
                     (lastError?.let { ": $it" } ?: ".")
@@ -651,33 +637,62 @@ class SiteSession(
         return false
     }
 
+    private fun isGenerationLive(generation: Int, target: AdapterConnectionTarget): Boolean {
+        return !closed.get() &&
+            connectionGeneration.get() == generation &&
+            activeTargetRef.get() === target
+    }
+
+    /**
+     * Install only if session is open, generation matches, and target is still active.
+     * @return true if installed
+     */
+    private suspend fun tryInstallAdapter(
+        generation: Int,
+        target: AdapterConnectionTarget,
+        fresh: PoolSystemAdapter,
+        snap: SiteSnapshot
+    ): Boolean {
+        if (!isGenerationLive(generation, target)) return false
+        return installMutex.withLock {
+            if (!isGenerationLive(generation, target)) return@withLock false
+            adapterRef.set(fresh)
+            _site.value = snap
+            consecutiveRefreshFailures = 0
+            lastLivePath = target.path
+            _connection.value = fresh.connection.value
+            _canRetryConnection.value = false
+            instrumentation.onSuccessfulInstall()
+            startPolling(forGeneration = generation)
+            true
+        }
+    }
+
     private fun applyConfirmedUnitIfPresent(
         adapter: PoolSystemAdapter,
         snap: SiteSnapshot
     ): SiteSnapshot {
-        val unit = confirmedTemperatureUnit ?: return snap
+        val unit = confirmedTemperatureUnit.get() ?: return snap
         if (adapter is ScreenLogicAdapter) {
             adapter.confirmTemperatureUnit(unit)
         }
         return snap.withConfirmedUnit(unit)
     }
 
-    private fun clearConfirmedUnitLocked() {
-        confirmedTemperatureUnit = null
+    private fun clearCredentialsSync() {
+        activeTargetRef.set(null)
+        activeFactoryRef.set(null)
+        confirmedTemperatureUnit.set(null)
     }
 
-    private fun clearCredentialsLocked() {
-        activeTarget = null
-        activeFactory = null
-        clearConfirmedUnitLocked()
-    }
+    private fun invalidateGeneration(): Int = connectionGeneration.incrementAndGet()
 
-    private fun stopPollingLocked() {
+    private fun cancelPoll() {
         pollJob?.cancel()
         pollJob = null
     }
 
-    private fun cancelReconnectLocked() {
+    private fun cancelReconnectOwned() {
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectInFlight.set(false)
@@ -690,13 +705,23 @@ class SiteSession(
     @VisibleForTesting
     fun lastAutomaticReconnectAttempts(): Int = lastReconnectAttempts.get()
 
-    /**
-     * Test-only inspection of the in-memory target.
-     * Production UI must not use this for diagnostics (may hold credentials).
-     */
-    /** Test-only. Not for production diagnostics (may hold credentials). */
     @VisibleForTesting
-    fun activeConnectionTargetForTest(): AdapterConnectionTarget? = activeTarget
+    fun connectionGenerationForTest(): Int = connectionGeneration.get()
+
+    @VisibleForTesting
+    fun activeConnectionTargetForTest(): AdapterConnectionTarget? = activeTargetRef.get()
+
+    @VisibleForTesting
+    fun adapterForTest(): PoolSystemAdapter? = adapterRef.get()
+
+    @VisibleForTesting
+    suspend fun awaitCleanupIdle() = cleanup.awaitIdle()
+
+    @VisibleForTesting
+    fun cleanupScheduledCount(): Int = cleanup.scheduledCount()
+
+    @VisibleForTesting
+    fun cleanupCompletedCount(): Int = cleanup.completedCount()
 
     companion object {
         const val CLOSED_MESSAGE = "Session is closed."

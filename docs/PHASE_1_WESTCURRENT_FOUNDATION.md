@@ -331,9 +331,57 @@ Human reviewer should still smoke-test the APK once on an emulator/device before
 
 ---
 
+## Phase 1.4 Teardown and Retry Race Correction
+
+Final concurrency fixes for PR #1.
+
+### Non-blocking teardown
+
+**Problem:** `close()` used `runBlocking` + session mutex + suspending `adapter.disconnect()`, which could block Android’s main thread during `ViewModel.onCleared()` if disconnect waited on network or a held mutex.
+
+**Design:**
+- `close()` is fully synchronous and non-blocking: mark closed, bump connection generation, cancel poll + reconnect/retry jobs, clear target/factory/unit/receipts, detach adapter reference, publish `Disconnected`.
+- No `runBlocking`, no waiting on the install mutex, no network wait on the caller thread.
+- Best-effort `adapter.disconnect()` is scheduled on a **per-session** `AdapterCleanupScheduler` (IO dispatcher, 5s timeout). Cleanup cannot install or reactivate adapters.
+- Tests inject the scheduler dispatcher and can `awaitCleanupIdle()`.
+
+### Connection-generation design
+
+- Monotonic `connectionGeneration` (atomic int).
+- Bumped on: new-target `connect`, `disconnect`, `close`.
+- Automatic reconnect keeps the same generation (same target session).
+- Every connect/reconnect/retry cycle captures generation + target identity.
+- Before install: not closed, generation still matches, `activeTarget ===` expected target.
+- On failure: dispose the fresh adapter asynchronously; do not mutate site/connection for an obsolete generation.
+
+### Reconnect/retry job ownership
+
+- Automatic reconnect and explicit `retryConnection()` share one `reconnectJob` + single-flight flag.
+- `disconnect` / `close` / new-target connect cancel that job and clear `reconnectInFlight`.
+- Retry and auto-reconnect cannot run concurrently.
+
+### Race tests (`Phase14TeardownRetryRaceTest`)
+
+| Scenario | Expected |
+|----------|----------|
+| `close` while disconnect hangs | returns &lt; 500ms; target/unit cleared; cleanup eventually runs |
+| `close` mid-connect | no adapter install after connect resumes |
+| Retry then `disconnect` | stays Disconnected; no install; no polling; target null |
+| Retry A then connect B | B remains active; A cannot overwrite |
+| Auto-reconnect then disconnect | same protection |
+| Close during retry | remains closed; no install |
+| Valid same-target reconnect | confirmed unit still preserved |
+| Source guard | no `runBlocking` / `GlobalScope` in production SiteSession code |
+
+### Remaining limitations (after 1.4)
+
+Same product limitations as Phase 1.3; race windows for stale install after disconnect/close are closed by generation + job cancel.
+
+---
+
 ## Known limitations
 
-(See Phase 1.3 section for the authoritative list.)
+(See Phase 1.4 / 1.3 sections for the authoritative list.)
 
 ---
 
