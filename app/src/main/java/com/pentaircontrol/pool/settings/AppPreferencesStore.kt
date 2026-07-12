@@ -36,6 +36,9 @@ interface AppPreferencesStore {
 
         /** Example non-sensitive preference key (display). */
         const val KEY_PREFER_SIMULATOR_HINT = "westcurrent.prefer_simulator_hint"
+
+        /** Non-sensitive display preference: appearance choice ("system" | "light" | "dark"). */
+        const val KEY_APPEARANCE = "westcurrent.appearance"
     }
 }
 
