@@ -13,26 +13,42 @@ import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.DomainCommandKind
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.SystemCapabilities
+import com.pentaircontrol.pool.domain.Temperature
+import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.data.HeatMode as LegacyHeatMode
 
 /**
  * Maps ScreenLogic DTOs into vendor-neutral domain models.
  * Protocol integers become opaque domain IDs here.
+ *
+ * ## Temperature unit evidence (Phase 1.2)
+ *
+ * Inspected protocol surfaces in this codebase and community references:
+ * - Pool status (`POOLSTATUS`) decodes raw i32 temperature values with **no unit field**.
+ * - `CTRLCONFIG` refresh is best-effort for circuit names only; this client does not decode
+ *   a temperature-scale flag from the controller config payload.
+ * - Official ScreenLogic UI allows Fahrenheit/Celsius in General Settings, and community
+ *   APIs note values are "in whatever scale your pool is set to" — but that scale is **not**
+ *   exposed as a reliable field on the IP status path we implement today.
+ *
+ * Therefore [temperatureUnit] defaults to [TemperatureUnit.UNKNOWN] unless the caller
+ * supplies a session-confirmed unit. We do **not** infer °F from locale, IP, or magnitude.
  */
 object ScreenLogicMapper {
 
     fun toDomain(
         status: PoolStatus,
         path: ConnectionPath,
-        asOfMs: Long = System.currentTimeMillis()
+        asOfMs: Long = System.currentTimeMillis(),
+        temperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN
     ): SiteSnapshot {
         val bodies = buildList {
-            add(bodyToDomain(status.pool, BodyKind.POOL, protocolIndex = 0))
-            // EasyTouch often reports spa even when unused; still include when present in payload.
-            add(bodyToDomain(status.spa, BodyKind.SPA, protocolIndex = 1))
+            add(bodyToDomain(status.pool, BodyKind.POOL, protocolIndex = 0, temperatureUnit))
+            add(bodyToDomain(status.spa, BodyKind.SPA, protocolIndex = 1, temperatureUnit))
         }
         val circuits = status.circuits.map { circuitToDomain(it) }
         val lightPrograms = ScreenLogicLightPrograms.domainPrograms()
+        val lightTargets = ScreenLogicLightPrograms.domainTargets()
         val caps = SystemCapabilities(
             commandKinds = setOf(
                 DomainCommandKind.SET_CIRCUIT,
@@ -42,13 +58,15 @@ object ScreenLogicMapper {
             ),
             controllableCircuits = circuits.filter { it.isControllable }.map { it.id }.toSet(),
             heatCapableBodies = bodies.filter { it.supportsHeat }.map { it.id }.toSet(),
-            lightPrograms = lightPrograms.map { it.id }.toSet()
+            lightPrograms = lightPrograms.map { it.id }.toSet(),
+            lightTargets = lightTargets.map { it.id }.toSet()
         )
         return SiteSnapshot(
             bodies = bodies,
             circuits = circuits,
             lightPrograms = lightPrograms,
-            airTemp = status.airTemp,
+            lightTargets = lightTargets,
+            airTemp = Temperature(status.airTemp, temperatureUnit),
             freezeMode = status.freezeMode,
             chemistry = ChemistrySnapshot(
                 pH = status.pH,
@@ -58,7 +76,8 @@ object ScreenLogicMapper {
             controllerVersion = status.version,
             asOfMs = asOfMs,
             source = path,
-            capabilities = caps
+            capabilities = caps,
+            temperatureUnit = temperatureUnit
         )
     }
 
@@ -79,14 +98,19 @@ object ScreenLogicMapper {
             isRemote = isRemote
         )
 
-    private fun bodyToDomain(body: BodyStatus, kind: BodyKind, protocolIndex: Int): BodyState =
+    private fun bodyToDomain(
+        body: BodyStatus,
+        kind: BodyKind,
+        protocolIndex: Int,
+        unit: TemperatureUnit
+    ): BodyState =
         BodyState(
             id = ScreenLogicIds.body(protocolIndex),
             kind = kind,
             displayName = body.name,
-            currentTemp = body.currentTemp,
-            heatSetPoint = body.heatSetPoint,
-            coolSetPoint = body.coolSetPoint,
+            currentTemp = Temperature(body.currentTemp, unit),
+            heatSetPoint = Temperature(body.heatSetPoint, unit),
+            coolSetPoint = Temperature(body.coolSetPoint, unit),
             heatMode = ScreenLogicHeatMapper.fromProtocol(legacyHeatCode(body.heatMode)),
             heatActive = body.heatActive,
             supportsHeat = true

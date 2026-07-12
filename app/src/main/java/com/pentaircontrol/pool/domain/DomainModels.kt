@@ -3,11 +3,13 @@ package com.pentaircontrol.pool.domain
 /**
  * Vendor-neutral domain model for WestCurrent.
  *
- * Rules (Phase 1.1):
+ * Rules (Phase 1.1 + 1.2):
  * - No ScreenLogic / Pentair / Jandy packet numbers
  * - Identifiers are opaque stable strings
  * - Bodies are a collection (pool-only, spa-only, multi-body OK)
- * - Light programs are adapter-declared, not global protocol enums
+ * - Light programs are adapter-declared and bound to light targets
+ * - Connection targets are adapter-owned (see [AdapterConnectionTarget])
+ * - Temperatures always carry an explicit unit
  */
 
 /** Opaque stable body identifier (e.g. "screenlogic:body:0"). Do not parse protocol numbers from this. */
@@ -26,6 +28,63 @@ value class CircuitId(val value: String) {
 @JvmInline
 value class LightProgramId(val value: String) {
     override fun toString(): String = value
+}
+
+/**
+ * Opaque stable lighting target / group identifier.
+ * Commands coordinate by this id, not by the selected program.
+ */
+@JvmInline
+value class LightTargetId(val value: String) {
+    override fun toString(): String = value
+}
+
+/** Explicit temperature scale. Never infer from locale or value magnitude. */
+enum class TemperatureUnit {
+    FAHRENHEIT,
+    CELSIUS,
+    UNKNOWN
+}
+
+/**
+ * Temperature with mandatory unit. Never display a bare ° without F/C.
+ */
+data class Temperature(
+    val value: Int,
+    val unit: TemperatureUnit
+) {
+    /** Explicit display: "86°F", "30°C", or "86°?" when unknown. */
+    fun format(): String = when (unit) {
+        TemperatureUnit.FAHRENHEIT -> "${value}°F"
+        TemperatureUnit.CELSIUS -> "${value}°C"
+        TemperatureUnit.UNKNOWN -> "${value}°?"
+    }
+
+    fun isKnown(): Boolean = unit != TemperatureUnit.UNKNOWN
+
+    companion object {
+        fun fahrenheit(value: Int) = Temperature(value, TemperatureUnit.FAHRENHEIT)
+        fun celsius(value: Int) = Temperature(value, TemperatureUnit.CELSIUS)
+        fun unknown(value: Int) = Temperature(value, TemperatureUnit.UNKNOWN)
+    }
+}
+
+/** Centralized conversion helpers (tested). Not applied silently by SafetyPolicy. */
+object TemperatureConversion {
+    fun fahrenheitToCelsius(f: Int): Int = ((f - 32) * 5) / 9
+    fun celsiusToFahrenheit(c: Int): Int = (c * 9) / 5 + 32
+
+    fun convert(temp: Temperature, to: TemperatureUnit): Temperature? {
+        if (temp.unit == TemperatureUnit.UNKNOWN || to == TemperatureUnit.UNKNOWN) return null
+        if (temp.unit == to) return temp
+        return when {
+            temp.unit == TemperatureUnit.FAHRENHEIT && to == TemperatureUnit.CELSIUS ->
+                Temperature.celsius(fahrenheitToCelsius(temp.value))
+            temp.unit == TemperatureUnit.CELSIUS && to == TemperatureUnit.FAHRENHEIT ->
+                Temperature.fahrenheit(celsiusToFahrenheit(temp.value))
+            else -> null
+        }
+    }
 }
 
 /** Semantic heat modes only — no vendor codes. */
@@ -50,12 +109,25 @@ enum class LightActionCategory {
 
 /**
  * Adapter-declared light action / program. Protocol values live only in the owning adapter.
+ * Bound to a [LightTargetId] so coordination is by target, not program.
  */
 data class LightProgram(
     val id: LightProgramId,
     val displayName: String,
     val category: LightActionCategory,
-    val adapterId: String
+    val adapterId: String,
+    val targetId: LightTargetId
+)
+
+/**
+ * Controllable lighting target or group. Programs available for this target are listed
+ * via [programIds]; adapters may expose one or many targets.
+ */
+data class LightTarget(
+    val id: LightTargetId,
+    val displayName: String,
+    val adapterId: String,
+    val programIds: Set<LightProgramId>
 )
 
 enum class BodyKind { POOL, SPA, OTHER }
@@ -66,6 +138,17 @@ enum class ConnectionPath {
     SIMULATOR,
     CACHED,
     UNKNOWN
+}
+
+/**
+ * Vendor-neutral connection target boundary.
+ * Concrete types live with their adapters (ScreenLogic local/remote, Simulator, future Jandy).
+ * Shared domain must not grow vendor-specific sealed login variants.
+ */
+interface AdapterConnectionTarget {
+    val adapterId: String
+    val path: ConnectionPath
+    val displayLabel: String
 }
 
 sealed class ConnectionStatus {
@@ -156,9 +239,10 @@ data class DomainCommand(
     val circuitId: CircuitId? = null,
     val circuitOn: Boolean? = null,
     val bodyId: BodyId? = null,
-    val temperature: Int? = null,
+    val temperature: Temperature? = null,
     val heatMode: HeatMode? = null,
     val lightProgramId: LightProgramId? = null,
+    val lightTargetId: LightTargetId? = null,
     val elevatedHeatConfirmed: Boolean = false,
     val issuedAtMs: Long = System.currentTimeMillis()
 ) {
@@ -167,7 +251,9 @@ data class DomainCommand(
         DomainCommandKind.SET_CIRCUIT -> "circuit:${circuitId?.value}"
         DomainCommandKind.SET_HEAT_SETPOINT,
         DomainCommandKind.SET_HEAT_MODE -> "body:${bodyId?.value}"
-        DomainCommandKind.SEND_LIGHT_PROGRAM -> "light:${lightProgramId?.value ?: "group"}"
+        // Coordinate by lighting target/group — not program id (Party vs Romance are same target).
+        DomainCommandKind.SEND_LIGHT_PROGRAM ->
+            "light-target:${lightTargetId?.value ?: "unspecified"}"
     }
 }
 
@@ -183,9 +269,9 @@ data class BodyState(
     val id: BodyId,
     val kind: BodyKind,
     val displayName: String,
-    val currentTemp: Int? = null,
-    val heatSetPoint: Int? = null,
-    val coolSetPoint: Int? = null,
+    val currentTemp: Temperature? = null,
+    val heatSetPoint: Temperature? = null,
+    val coolSetPoint: Temperature? = null,
     val heatMode: HeatMode? = null,
     val heatActive: Boolean = false,
     val supportsHeat: Boolean = true
@@ -213,7 +299,8 @@ data class SystemCapabilities(
     val commandKinds: Set<DomainCommandKind> = emptySet(),
     val controllableCircuits: Set<CircuitId> = emptySet(),
     val heatCapableBodies: Set<BodyId> = emptySet(),
-    val lightPrograms: Set<LightProgramId> = emptySet()
+    val lightPrograms: Set<LightProgramId> = emptySet(),
+    val lightTargets: Set<LightTargetId> = emptySet()
 ) {
     fun supports(kind: DomainCommandKind): Boolean = kind in commandKinds
 }
@@ -225,22 +312,46 @@ data class SiteSnapshot(
     val bodies: List<BodyState> = emptyList(),
     val circuits: List<CircuitState> = emptyList(),
     val lightPrograms: List<LightProgram> = emptyList(),
-    val airTemp: Int = 0,
+    val lightTargets: List<LightTarget> = emptyList(),
+    val airTemp: Temperature? = null,
     val freezeMode: Boolean = false,
     val chemistry: ChemistrySnapshot = ChemistrySnapshot(),
     val controllerVersion: String? = null,
     val asOfMs: Long = System.currentTimeMillis(),
     val source: ConnectionPath = ConnectionPath.UNKNOWN,
-    val capabilities: SystemCapabilities = SystemCapabilities()
+    val capabilities: SystemCapabilities = SystemCapabilities(),
+    /**
+     * System / session temperature unit for this snapshot.
+     * UNKNOWN means heat setpoint submission must wait for explicit session confirmation.
+     */
+    val temperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN
 ) {
     val activeCircuitCount: Int get() = circuits.count { it.isOn }
 
     fun body(id: BodyId): BodyState? = bodies.find { it.id == id }
     fun circuit(id: CircuitId): CircuitState? = circuits.find { it.id == id }
     fun lightProgram(id: LightProgramId): LightProgram? = lightPrograms.find { it.id == id }
+    fun lightTarget(id: LightTargetId): LightTarget? = lightTargets.find { it.id == id }
 
     fun primaryPool(): BodyState? = bodies.find { it.kind == BodyKind.POOL }
     fun primarySpa(): BodyState? = bodies.find { it.kind == BodyKind.SPA }
+
+    /** Re-label all temperatures with a confirmed unit (raw values unchanged). */
+    fun withConfirmedUnit(unit: TemperatureUnit): SiteSnapshot {
+        if (unit == TemperatureUnit.UNKNOWN) return this
+        fun Temperature?.relabel(): Temperature? = this?.copy(unit = unit)
+        return copy(
+            temperatureUnit = unit,
+            airTemp = airTemp.relabel(),
+            bodies = bodies.map { b ->
+                b.copy(
+                    currentTemp = b.currentTemp.relabel(),
+                    heatSetPoint = b.heatSetPoint.relabel(),
+                    coolSetPoint = b.coolSetPoint.relabel()
+                )
+            }
+        )
+    }
 }
 
 data class DiscoveredGateway(
@@ -250,12 +361,6 @@ data class DiscoveredGateway(
     val port: Int,
     val path: ConnectionPath = ConnectionPath.LOCAL_LAN
 )
-
-sealed class ConnectionTarget {
-    data class Local(val gateway: DiscoveredGateway, val password: String = "") : ConnectionTarget()
-    data class Remote(val systemCode: String, val password: String = "") : ConnectionTarget()
-    data class Simulator(val profileName: String = "Demo EasyTouch") : ConnectionTarget()
-}
 
 enum class Capability {
     CIRCUIT_TOGGLE,

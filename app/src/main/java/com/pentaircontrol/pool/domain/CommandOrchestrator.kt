@@ -15,6 +15,9 @@ import java.util.concurrent.ConcurrentHashMap
  * Concurrency: a global short lock protects receipt bookkeeping; **target-scoped** mutexes
  * serialize conflicting commands to the same equipment target without blocking unrelated targets
  * for the full confirmation window.
+ *
+ * Light commands use [DomainCommand.lightTargetId] as the coordination key so different programs
+ * on the same lighting group serialize.
  */
 class CommandOrchestrator(
     private val safetyPolicy: SafetyPolicy = SafetyPolicy(),
@@ -62,11 +65,9 @@ class CommandOrchestrator(
 
         when (decision) {
             is SafetyPolicy.Decision.Reject -> {
-                // Rejected preflight — no equipment failure receipt
                 return SubmitResult(rejectedReason = decision.reason)
             }
             is SafetyPolicy.Decision.RequireConfirmation -> {
-                // Confirmation is not a failed equipment command
                 return SubmitResult(
                     requiresConfirmation = true,
                     confirmationReason = decision.reason
@@ -90,12 +91,10 @@ class CommandOrchestrator(
         val targetMutex = targetLocks.getOrPut(targetKey) { Mutex() }
 
         return targetMutex.withLock {
-            // Re-check duplicate under target lock
             val stillDup = bookkeeping.withLock {
                 _receipts.value.any {
                     it.lifecycle == CommandLifecycle.Pending &&
-                        it.command.targetKey() == targetKey &&
-                        similarIntent(it.command, command)
+                        it.command.targetKey() == targetKey
                 }
             }
             if (stillDup) {
@@ -137,21 +136,10 @@ class CommandOrchestrator(
         }
     }
 
-    private fun similarIntent(a: DomainCommand, b: DomainCommand): Boolean {
-        if (a.kind != b.kind) return false
-        return when (a.kind) {
-            DomainCommandKind.SET_CIRCUIT -> a.circuitId == b.circuitId
-            DomainCommandKind.SET_HEAT_SETPOINT,
-            DomainCommandKind.SET_HEAT_MODE -> a.bodyId == b.bodyId
-            DomainCommandKind.SEND_LIGHT_PROGRAM -> a.lightProgramId == b.lightProgramId
-        }
-    }
-
     private suspend fun awaitConfirmation(
         adapter: PoolSystemAdapter,
         command: DomainCommand
     ): CommandReceipt {
-        // Lights: no reported program channel on ScreenLogic — honest unverified outcome
         if (command.kind == DomainCommandKind.SEND_LIGHT_PROGRAM) {
             return try {
                 adapter.refresh()
@@ -225,7 +213,11 @@ class CommandOrchestrator(
             DomainCommandKind.SET_HEAT_SETPOINT -> {
                 val bodyId = command.bodyId ?: return false
                 val temp = command.temperature ?: return false
-                snapshot.body(bodyId)?.heatSetPoint == temp
+                val reported = snapshot.body(bodyId)?.heatSetPoint ?: return false
+                reported.value == temp.value &&
+                    (reported.unit == temp.unit ||
+                        reported.unit == TemperatureUnit.UNKNOWN ||
+                        temp.unit == TemperatureUnit.UNKNOWN)
             }
             DomainCommandKind.SET_HEAT_MODE -> {
                 val bodyId = command.bodyId ?: return false

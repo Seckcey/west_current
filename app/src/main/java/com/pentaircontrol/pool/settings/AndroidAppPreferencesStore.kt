@@ -8,6 +8,8 @@ import android.content.SharedPreferences
  *
  * **Not encrypted.** MODE_PRIVATE only prevents other apps from reading the file;
  * it does not encrypt contents at rest.
+ *
+ * On construction, clears stale system-code preference keys from earlier builds.
  */
 class AndroidAppPreferencesStore(context: Context) : AppPreferencesStore {
     private val prefs: SharedPreferences =
@@ -15,6 +17,10 @@ class AndroidAppPreferencesStore(context: Context) : AppPreferencesStore {
             "westcurrent_app_prefs",
             Context.MODE_PRIVATE
         )
+
+    init {
+        clearSensitiveConnectionKeys()
+    }
 
     override fun getString(key: String): String? = prefs.getString(key, null)
 

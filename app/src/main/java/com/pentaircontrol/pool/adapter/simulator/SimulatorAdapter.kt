@@ -1,5 +1,6 @@
 package com.pentaircontrol.pool.adapter.simulator
 
+import com.pentaircontrol.pool.domain.AdapterConnectionTarget
 import com.pentaircontrol.pool.domain.BodyId
 import com.pentaircontrol.pool.domain.BodyKind
 import com.pentaircontrol.pool.domain.BodyState
@@ -9,16 +10,19 @@ import com.pentaircontrol.pool.domain.CircuitId
 import com.pentaircontrol.pool.domain.CircuitState
 import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.ConnectionStatus
-import com.pentaircontrol.pool.domain.ConnectionTarget
 import com.pentaircontrol.pool.domain.DomainCommand
 import com.pentaircontrol.pool.domain.DomainCommandKind
 import com.pentaircontrol.pool.domain.HeatMode
 import com.pentaircontrol.pool.domain.LightActionCategory
 import com.pentaircontrol.pool.domain.LightProgram
 import com.pentaircontrol.pool.domain.LightProgramId
+import com.pentaircontrol.pool.domain.LightTarget
+import com.pentaircontrol.pool.domain.LightTargetId
 import com.pentaircontrol.pool.domain.PoolSystemAdapter
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.SystemCapabilities
+import com.pentaircontrol.pool.domain.Temperature
+import com.pentaircontrol.pool.domain.TemperatureUnit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,7 +32,7 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * Configurable in-process equipment simulator. Never talks to real hardware.
- * Capabilities and body set are configurable for limited-system tests.
+ * Supports Fahrenheit and Celsius profiles via [Config.temperatureUnit].
  */
 class SimulatorAdapter(
     private val config: Config = Config()
@@ -42,11 +46,14 @@ class SimulatorAdapter(
         val hangCommandMs: Long = 0L,
         val disconnectAfterCommands: Int = 0,
         val failNextRefresh: Boolean = false,
-        /** Which bodies to expose: POOL, SPA, or both. */
         val bodyKinds: Set<BodyKind> = setOf(BodyKind.POOL, BodyKind.SPA),
         val supportCircuits: Boolean = true,
         val supportHeat: Boolean = true,
-        val supportLights: Boolean = true
+        val supportLights: Boolean = true,
+        /** Explicit unit for this profile — never UNKNOWN for simulator demos. */
+        val temperatureUnit: TemperatureUnit = TemperatureUnit.FAHRENHEIT,
+        /** Optional second independent light target for multi-target tests. */
+        val dualLightTargets: Boolean = false
     )
 
     override val adapterId: String = ADAPTER_ID
@@ -59,6 +66,7 @@ class SimulatorAdapter(
     private var timeoutNext = config.timeoutNextCommand
     private var failRefresh = config.failNextRefresh
     private var hangMs = config.hangCommandMs
+    private var connectCount = 0
 
     private val _connection = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
     override val connection: StateFlow<ConnectionStatus> = _connection.asStateFlow()
@@ -76,6 +84,9 @@ class SimulatorAdapter(
             }
             if (config.supportLights) add(Capability.LIGHT_COMMAND)
         }
+
+    /** Test/inspection: how many times [connect] completed successfully. */
+    fun successfulConnectCount(): Int = connectCount
 
     fun armFailNextCommand() {
         failNext = true
@@ -104,17 +115,20 @@ class SimulatorAdapter(
         _connection.value = ConnectionStatus.Simulator(config.profileName)
     }
 
-    override suspend fun connect(target: ConnectionTarget) = mutex.withLock {
+    override suspend fun connect(target: AdapterConnectionTarget) = mutex.withLock {
         _connection.value = ConnectionStatus.Connecting
         delay(20)
-        if (target !is ConnectionTarget.Simulator) {
+        if (target.adapterId != adapterId || target !is SimulatorConnectionTarget) {
             _connection.value = ConnectionStatus.ConnectionFailed(
-                "SimulatorAdapter only accepts ConnectionTarget.Simulator"
+                "SimulatorAdapter only accepts SimulatorConnectionTarget"
             )
-            throw IllegalArgumentException("SimulatorAdapter only accepts simulator targets")
+            throw IllegalArgumentException(
+                "SimulatorAdapter only accepts SimulatorConnectionTarget, got ${target::class.simpleName}"
+            )
         }
         connected = true
         commandsSent = 0
+        connectCount++
         state = initialSnapshot(config.copy(profileName = target.profileName))
         _snapshot.value = state
         _connection.value = ConnectionStatus.Simulator(target.profileName)
@@ -239,13 +253,18 @@ class SimulatorAdapter(
         val bodies = current.bodies.map { body ->
             val set = body.heatSetPoint ?: return@map body
             val cur = body.currentTemp ?: return@map body
-            if (body.heatActive && cur < set) body.copy(currentTemp = cur + 1) else body
+            if (body.heatActive && cur.value < set.value) {
+                body.copy(currentTemp = cur.copy(value = cur.value + 1))
+            } else body
         }
         return current.copy(bodies = bodies, asOfMs = System.currentTimeMillis())
     }
 
     companion object {
         const val ADAPTER_ID = "westcurrent.simulator"
+
+        val PRIMARY_LIGHT_TARGET: LightTargetId = LightTargetId("simulator:lights:primary")
+        val SECONDARY_LIGHT_TARGET: LightTargetId = LightTargetId("simulator:lights:secondary")
 
         fun bodyId(kind: BodyKind): BodyId = when (kind) {
             BodyKind.POOL -> BodyId("simulator:body:pool")
@@ -258,6 +277,14 @@ class SimulatorAdapter(
         fun lightId(key: String): LightProgramId = LightProgramId("simulator:light:$key")
 
         fun initialSnapshot(config: Config): SiteSnapshot {
+            val unit = config.temperatureUnit.let {
+                if (it == TemperatureUnit.UNKNOWN) TemperatureUnit.FAHRENHEIT else it
+            }
+            val isC = unit == TemperatureUnit.CELSIUS
+
+            fun t(fValue: Int, cValue: Int): Temperature =
+                if (isC) Temperature.celsius(cValue) else Temperature.fahrenheit(fValue)
+
             val bodies = buildList {
                 if (BodyKind.POOL in config.bodyKinds) {
                     add(
@@ -265,8 +292,8 @@ class SimulatorAdapter(
                             id = bodyId(BodyKind.POOL),
                             kind = BodyKind.POOL,
                             displayName = "Pool",
-                            currentTemp = 82,
-                            heatSetPoint = 86,
+                            currentTemp = t(82, 28),
+                            heatSetPoint = t(86, 30),
                             heatMode = HeatMode.OFF,
                             heatActive = false,
                             supportsHeat = config.supportHeat
@@ -279,8 +306,8 @@ class SimulatorAdapter(
                             id = bodyId(BodyKind.SPA),
                             kind = BodyKind.SPA,
                             displayName = "Spa",
-                            currentTemp = 97,
-                            heatSetPoint = 100,
+                            currentTemp = t(97, 36),
+                            heatSetPoint = t(100, 38),
                             heatMode = HeatMode.HEATER,
                             heatActive = true,
                             supportsHeat = config.supportHeat
@@ -299,15 +326,49 @@ class SimulatorAdapter(
                 )
             } else emptyList()
 
-            val lights = if (config.supportLights) {
-                listOf(
-                    LightProgram(lightId("all_off"), "All Off", LightActionCategory.OFF, ADAPTER_ID),
-                    LightProgram(lightId("all_on"), "All On", LightActionCategory.ON, ADAPTER_ID),
-                    LightProgram(lightId("party"), "Party", LightActionCategory.SET_PROGRAM, ADAPTER_ID),
-                    LightProgram(lightId("blue"), "Blue", LightActionCategory.SET_PROGRAM, ADAPTER_ID),
-                    LightProgram(lightId("hold"), "Hold", LightActionCategory.HOLD, ADAPTER_ID)
-                )
-            } else emptyList()
+            val lights: List<LightProgram>
+            val targets: List<LightTarget>
+            if (config.supportLights) {
+                if (config.dualLightTargets) {
+                    val primaryPrograms = listOf(
+                        LightProgram(lightId("all_off"), "All Off", LightActionCategory.OFF, ADAPTER_ID, PRIMARY_LIGHT_TARGET),
+                        LightProgram(lightId("party"), "Party", LightActionCategory.SET_PROGRAM, ADAPTER_ID, PRIMARY_LIGHT_TARGET),
+                        LightProgram(lightId("blue"), "Blue", LightActionCategory.SET_PROGRAM, ADAPTER_ID, PRIMARY_LIGHT_TARGET)
+                    )
+                    val secondaryPrograms = listOf(
+                        LightProgram(lightId("sec_off"), "Sec Off", LightActionCategory.OFF, ADAPTER_ID, SECONDARY_LIGHT_TARGET),
+                        LightProgram(lightId("sec_party"), "Sec Party", LightActionCategory.SET_PROGRAM, ADAPTER_ID, SECONDARY_LIGHT_TARGET)
+                    )
+                    lights = primaryPrograms + secondaryPrograms
+                    targets = listOf(
+                        LightTarget(
+                            PRIMARY_LIGHT_TARGET, "Primary Lights", ADAPTER_ID,
+                            primaryPrograms.map { it.id }.toSet()
+                        ),
+                        LightTarget(
+                            SECONDARY_LIGHT_TARGET, "Secondary Lights", ADAPTER_ID,
+                            secondaryPrograms.map { it.id }.toSet()
+                        )
+                    )
+                } else {
+                    lights = listOf(
+                        LightProgram(lightId("all_off"), "All Off", LightActionCategory.OFF, ADAPTER_ID, PRIMARY_LIGHT_TARGET),
+                        LightProgram(lightId("all_on"), "All On", LightActionCategory.ON, ADAPTER_ID, PRIMARY_LIGHT_TARGET),
+                        LightProgram(lightId("party"), "Party", LightActionCategory.SET_PROGRAM, ADAPTER_ID, PRIMARY_LIGHT_TARGET),
+                        LightProgram(lightId("blue"), "Blue", LightActionCategory.SET_PROGRAM, ADAPTER_ID, PRIMARY_LIGHT_TARGET),
+                        LightProgram(lightId("hold"), "Hold", LightActionCategory.HOLD, ADAPTER_ID, PRIMARY_LIGHT_TARGET)
+                    )
+                    targets = listOf(
+                        LightTarget(
+                            PRIMARY_LIGHT_TARGET, "Pool & Spa Lights", ADAPTER_ID,
+                            lights.map { it.id }.toSet()
+                        )
+                    )
+                }
+            } else {
+                lights = emptyList()
+                targets = emptyList()
+            }
 
             val kinds = buildSet {
                 if (config.supportCircuits) add(DomainCommandKind.SET_CIRCUIT)
@@ -322,18 +383,21 @@ class SimulatorAdapter(
                 bodies = bodies,
                 circuits = circuits,
                 lightPrograms = lights,
-                airTemp = 78,
+                lightTargets = targets,
+                airTemp = t(78, 26),
                 freezeMode = false,
                 chemistry = ChemistrySnapshot(pH = 7.4f, orp = 720, saltPpm = 3200),
-                controllerVersion = "Simulator 1.1 (${config.profileName})",
+                controllerVersion = "Simulator 1.2 (${config.profileName}, ${unit.name})",
                 asOfMs = System.currentTimeMillis(),
                 source = ConnectionPath.SIMULATOR,
                 capabilities = SystemCapabilities(
                     commandKinds = kinds,
                     controllableCircuits = circuits.filter { it.isControllable }.map { it.id }.toSet(),
                     heatCapableBodies = bodies.filter { it.supportsHeat }.map { it.id }.toSet(),
-                    lightPrograms = lights.map { it.id }.toSet()
-                )
+                    lightPrograms = lights.map { it.id }.toSet(),
+                    lightTargets = targets.map { it.id }.toSet()
+                ),
+                temperatureUnit = unit
             )
         }
     }

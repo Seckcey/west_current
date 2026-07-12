@@ -1,14 +1,15 @@
 package com.pentaircontrol.pool.adapter.screenlogic
 
+import com.pentaircontrol.pool.domain.AdapterConnectionTarget
 import com.pentaircontrol.pool.domain.Capability
 import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.ConnectionStatus
-import com.pentaircontrol.pool.domain.ConnectionTarget
 import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.DomainCommand
 import com.pentaircontrol.pool.domain.DomainCommandKind
 import com.pentaircontrol.pool.domain.PoolSystemAdapter
 import com.pentaircontrol.pool.domain.SiteSnapshot
+import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.protocol.Discovery
 import com.pentaircontrol.pool.protocol.RemoteLogin
 import com.pentaircontrol.pool.protocol.ScreenLogicClient
@@ -22,6 +23,10 @@ import kotlinx.coroutines.sync.withLock
 /**
  * Wraps existing ScreenLogic protocol client behind the vendor-neutral adapter boundary.
  * All protocol integers and packet codes stay inside this adapter + protocol package.
+ *
+ * Accepts only [ScreenLogicLocalTarget] and [ScreenLogicRemoteTarget].
+ * Temperature unit is [TemperatureUnit.UNKNOWN] until the session confirms a unit
+ * (protocol does not reliably report scale on the paths we decode — see [ScreenLogicMapper]).
  */
 class ScreenLogicAdapter : PoolSystemAdapter {
     override val adapterId: String = ScreenLogicIds.ADAPTER_ID
@@ -34,6 +39,8 @@ class ScreenLogicAdapter : PoolSystemAdapter {
     private var activeAddress: String = ""
     private var activePort: Int = 0
     private var password: String = ""
+    /** Session-confirmed unit; not inferred from protocol. */
+    private var sessionTemperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN
 
     private val _connection = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
     override val connection: StateFlow<ConnectionStatus> = _connection.asStateFlow()
@@ -50,16 +57,32 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         Capability.REMOTE_ACCESS
     )
 
+    /** Apply user-confirmed temperature unit for the remainder of this adapter session. */
+    fun confirmTemperatureUnit(unit: TemperatureUnit) {
+        if (unit == TemperatureUnit.UNKNOWN) return
+        sessionTemperatureUnit = unit
+        _snapshot.value = _snapshot.value?.withConfirmedUnit(unit)
+    }
+
     override suspend fun discoverGateways(): List<DiscoveredGateway> {
         return Discovery.search().map { ScreenLogicMapper.gatewayInfoToDiscovered(it) }
     }
 
-    override suspend fun connect(target: ConnectionTarget) = mutex.withLock {
+    override suspend fun connect(target: AdapterConnectionTarget) = mutex.withLock {
+        if (target.adapterId != adapterId) {
+            _connection.value = ConnectionStatus.ConnectionFailed(
+                "ScreenLogicAdapter rejected foreign target (adapterId=${target.adapterId})."
+            )
+            throw IllegalArgumentException(
+                "ScreenLogicAdapter only accepts ScreenLogic connection targets, got ${target::class.simpleName}"
+            )
+        }
         disconnectInternal()
+        sessionTemperatureUnit = TemperatureUnit.UNKNOWN
         _connection.value = ConnectionStatus.Connecting
         try {
             when (target) {
-                is ConnectionTarget.Local -> {
+                is ScreenLogicLocalTarget -> {
                     password = target.password
                     val gw = ScreenLogicMapper.discoveredToGatewayInfo(target.gateway, isRemote = false)
                     val c = ScreenLogicClient(gw, password)
@@ -77,7 +100,7 @@ class ScreenLogicAdapter : PoolSystemAdapter {
                         port = activePort
                     )
                 }
-                is ConnectionTarget.Remote -> {
+                is ScreenLogicRemoteTarget -> {
                     password = target.password
                     val gwInfo = RemoteLogin.resolveGateway(target.systemCode)
                     val c = ScreenLogicClient(gwInfo, password)
@@ -103,9 +126,9 @@ class ScreenLogicAdapter : PoolSystemAdapter {
                         port = activePort
                     )
                 }
-                is ConnectionTarget.Simulator -> {
+                else -> {
                     throw IllegalArgumentException(
-                        "ScreenLogicAdapter cannot open a simulator target. Use SimulatorAdapter."
+                        "ScreenLogicAdapter cannot open ${target::class.simpleName}."
                     )
                 }
             }
@@ -164,7 +187,8 @@ class ScreenLogicAdapter : PoolSystemAdapter {
                     val body = command.bodyId?.let { ScreenLogicIds.protocolBodyIndex(it) }
                         ?: error("Invalid body id for ScreenLogic")
                     val temp = command.temperature ?: error("temperature required")
-                    c.setHeatSetPoint(body, temp)
+                    // Wire carries raw integer in controller's configured scale.
+                    c.setHeatSetPoint(body, temp.value)
                 }
                 DomainCommandKind.SET_HEAT_MODE -> {
                     val body = command.bodyId?.let { ScreenLogicIds.protocolBodyIndex(it) }
@@ -194,7 +218,11 @@ class ScreenLogicAdapter : PoolSystemAdapter {
             null
         }
         status = status.copy(version = version)
-        return ScreenLogicMapper.toDomain(status, activePath)
+        return ScreenLogicMapper.toDomain(
+            status,
+            activePath,
+            temperatureUnit = sessionTemperatureUnit
+        )
     }
 
     private suspend fun disconnectInternal() {

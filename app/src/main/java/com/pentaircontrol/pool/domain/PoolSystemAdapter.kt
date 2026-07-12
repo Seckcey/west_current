@@ -5,6 +5,9 @@ import kotlinx.coroutines.flow.StateFlow
 /**
  * Vendor adapter boundary. UI and domain services never talk to vendor protocols directly.
  * Future Jandy / IntelliCenter adapters implement this without UI rewrites.
+ *
+ * [connect] must accept only targets owned by this adapter ([AdapterConnectionTarget.adapterId]
+ * matching [adapterId]) and reject foreign targets clearly.
  */
 interface PoolSystemAdapter {
     val adapterId: String
@@ -16,7 +19,7 @@ interface PoolSystemAdapter {
     /** Coarse capability flags for UI chrome; detailed sets live on [SiteSnapshot.capabilities]. */
     val capabilities: Set<Capability>
 
-    suspend fun connect(target: ConnectionTarget)
+    suspend fun connect(target: AdapterConnectionTarget)
     suspend fun disconnect()
 
     /**
