@@ -19,7 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pentaircontrol.pool.data.LightCommand
+import com.pentaircontrol.pool.domain.LightCommand
 import com.pentaircontrol.pool.ui.theme.PoolAccent
 import com.pentaircontrol.pool.ui.theme.PoolAqua
 import com.pentaircontrol.pool.ui.theme.PoolCard
@@ -28,7 +28,10 @@ import com.pentaircontrol.pool.ui.theme.PoolTeal
 import com.pentaircontrol.pool.ui.theme.PoolWarm
 
 @Composable
-fun LightsScreen(onCommand: (LightCommand) -> Unit) {
+fun LightsScreen(
+    controlsEnabled: Boolean,
+    onCommand: (LightCommand) -> Unit
+) {
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text(
             "Color lights",
@@ -36,7 +39,11 @@ fun LightsScreen(onCommand: (LightCommand) -> Unit) {
             fontWeight = FontWeight.Bold
         )
         Text(
-            "Sends IntelliBrite / color-light show commands to the controller.",
+            if (controlsEnabled) {
+                "Commands are confirmed after the session remains healthy — light shows may not appear as discrete equipment state."
+            } else {
+                "Controls paused — connection is not live."
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
@@ -70,6 +77,7 @@ fun LightsScreen(onCommand: (LightCommand) -> Unit) {
                 }
                 Button(
                     onClick = { onCommand(cmd) },
+                    enabled = controlsEnabled,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
                     colors = colors

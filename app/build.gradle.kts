@@ -4,6 +4,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Keep intermediates outside OneDrive-synced tree to avoid file-lock failures on Windows.
+layout.buildDirectory.set(
+    file("${System.getenv("TEMP") ?: System.getProperty("java.io.tmpdir")}/westcurrent-app-build")
+)
+
 android {
     namespace = "com.pentaircontrol.pool"
     compileSdk = 35

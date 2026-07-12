@@ -12,34 +12,47 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.pentaircontrol.pool.ui.PoolApp
 import com.pentaircontrol.pool.ui.PoolViewModel
-import com.pentaircontrol.pool.ui.theme.PentairPoolTheme
+import com.pentaircontrol.pool.ui.PoolViewModelFactory
+import com.pentaircontrol.pool.ui.theme.WestCurrentTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            PentairPoolTheme(darkTheme = true) {
+            WestCurrentTheme(darkTheme = true) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    val vm: PoolViewModel = viewModel(factory = PoolViewModel.factory())
+                    val vm: PoolViewModel = viewModel(factory = PoolViewModelFactory(application))
                     val connection by vm.connection.collectAsStateWithLifecycle()
-                    val status by vm.status.collectAsStateWithLifecycle()
+                    val site by vm.site.collectAsStateWithLifecycle()
                     val gateways by vm.gateways.collectAsStateWithLifecycle()
+                    val receipts by vm.commandReceipts.collectAsStateWithLifecycle()
+                    val statusMessage by vm.statusMessage.collectAsStateWithLifecycle()
+                    val pendingHeat by vm.pendingHeatConfirmation.collectAsStateWithLifecycle()
 
                     PoolApp(
                         connection = connection,
-                        status = status,
+                        site = site,
                         gateways = gateways,
+                        commandReceipts = receipts,
+                        statusMessage = statusMessage,
+                        pendingHeatConfirmation = pendingHeat,
+                        savedSystemCode = vm.savedSystemCode.orEmpty(),
                         onDiscover = vm::discover,
                         onConnect = vm::connect,
                         onManualConnect = vm::connectManual,
-                        onRemoteConnect = vm::connectRemote,
-                        onDemo = vm::connectDemo,
+                        onRemoteConnect = { code, pass, remember ->
+                            vm.connectRemote(code, pass, remember)
+                        },
+                        onSimulator = vm::connectSimulator,
                         onDisconnect = vm::disconnect,
                         onToggleCircuit = vm::toggleCircuit,
                         onSetPoint = vm::setHeatSetPoint,
                         onHeatMode = vm::setHeatMode,
-                        onLight = vm::sendLightCommand
+                        onLight = vm::sendLightCommand,
+                        onConfirmElevatedHeat = vm::confirmElevatedHeat,
+                        onCancelElevatedHeat = vm::cancelElevatedHeat,
+                        onClearStatusMessage = vm::clearStatusMessage
                     )
                 }
             }

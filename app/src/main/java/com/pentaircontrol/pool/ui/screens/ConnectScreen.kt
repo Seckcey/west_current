@@ -28,6 +28,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -50,8 +51,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pentaircontrol.pool.data.ConnectionState
-import com.pentaircontrol.pool.data.GatewayInfo
+import com.pentaircontrol.pool.domain.ConnectionStatus
+import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.ui.theme.PoolAccent
 import com.pentaircontrol.pool.ui.theme.PoolAqua
 import com.pentaircontrol.pool.ui.theme.PoolDeep
@@ -60,22 +61,24 @@ import com.pentaircontrol.pool.ui.theme.PoolTeal
 
 @Composable
 fun ConnectScreen(
-    connection: ConnectionState,
-    gateways: List<GatewayInfo>,
+    connection: ConnectionStatus,
+    gateways: List<DiscoveredGateway>,
+    savedSystemCode: String,
     onDiscover: () -> Unit,
-    onConnect: (GatewayInfo, String) -> Unit,
+    onConnect: (DiscoveredGateway, String) -> Unit,
     onManualConnect: (String, Int, String) -> Unit,
-    onRemoteConnect: (systemCode: String, password: String) -> Unit,
-    onDemo: () -> Unit
+    onRemoteConnect: (systemCode: String, password: String, remember: Boolean) -> Unit,
+    onSimulator: () -> Unit
 ) {
     var ip by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("80") }
     var password by remember { mutableStateOf("") }
-    var systemCode by remember { mutableStateOf("") }
+    var systemCode by remember { mutableStateOf(savedSystemCode) }
+    var rememberCode by remember { mutableStateOf(savedSystemCode.isNotBlank()) }
     var showManual by remember { mutableStateOf(false) }
     var showLan by remember { mutableStateOf(false) }
 
-    val busy = connection is ConnectionState.Discovering || connection is ConnectionState.Connecting
+    val busy = connection is ConnectionStatus.Connecting
 
     Box(
         modifier = Modifier
@@ -112,20 +115,26 @@ fun ConnectScreen(
 
             Spacer(Modifier.height(16.dp))
             Text(
-                text = "Pool Control",
+                text = "WestCurrent",
                 style = MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "ScreenLogic 2 · EasyTouch 8",
+                text = "by 8 West Ventures",
+                style = MaterialTheme.typography.titleMedium,
+                color = PoolAccent,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+            Text(
+                text = "Local-first pool control · calm and clear",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = 4.dp, bottom = 28.dp)
             )
 
-            // —— Remote connect (primary — works away from home) ——
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
@@ -133,7 +142,7 @@ fun ConnectScreen(
                 ),
                 shape = RoundedCornerShape(20.dp)
             ) {
-                Column(Modifier.padding(20.dp)) {
+                Column(modifier = Modifier.padding(20.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Cloud, contentDescription = null, tint = PoolAccent)
                         Text(
@@ -144,8 +153,8 @@ fun ConnectScreen(
                         )
                     }
                     Text(
-                        "Same login as ScreenLogic Connect. System code is on the protocol adapter " +
-                            "label (bottom right, 6 characters, e.g. A1-B2-C3).",
+                        "System code is on the ScreenLogic protocol adapter label " +
+                            "(bottom right, 6 characters, e.g. A1-B2-C3).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 6.dp, bottom = 14.dp)
@@ -155,7 +164,7 @@ fun ConnectScreen(
                         value = systemCode,
                         onValueChange = { systemCode = it.uppercase() },
                         label = { Text("System code") },
-                        placeholder = { Text("A1-B2-C3 or Pentair: A1-B2-C3") },
+                        placeholder = { Text("A1-B2-C3") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         colors = fieldColors()
@@ -170,16 +179,16 @@ fun ConnectScreen(
                         modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
                         colors = fieldColors()
                     )
-                    Text(
-                        "If you set a remote access password in ScreenLogic General Settings, enter it here. " +
-                            "Many systems leave this blank (some still use default 1234).",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 6.dp, bottom = 12.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 4.dp)
+                    ) {
+                        Checkbox(checked = rememberCode, onCheckedChange = { rememberCode = it })
+                        Text("Remember system code on this device", style = MaterialTheme.typography.bodySmall)
+                    }
 
                     Button(
-                        onClick = { onRemoteConnect(systemCode, password) },
+                        onClick = { onRemoteConnect(systemCode, password, rememberCode) },
                         enabled = !busy && systemCode.isNotBlank(),
                         modifier = Modifier.fillMaxWidth().height(52.dp),
                         shape = RoundedCornerShape(14.dp),
@@ -188,7 +197,7 @@ fun ConnectScreen(
                             contentColor = PoolDeep
                         )
                     ) {
-                        if (connection is ConnectionState.Connecting) {
+                        if (busy) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(22.dp),
                                 strokeWidth = 2.dp,
@@ -205,7 +214,6 @@ fun ConnectScreen(
 
             Spacer(Modifier.height(16.dp))
 
-            // —— Local LAN ——
             OutlinedButton(
                 onClick = { showLan = !showLan },
                 modifier = Modifier.fillMaxWidth(),
@@ -224,9 +232,9 @@ fun ConnectScreen(
                     ),
                     shape = RoundedCornerShape(16.dp)
                 ) {
-                    Column(Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            "Discovers ScreenLogic adapters on this Wi‑Fi (UDP 1444).",
+                            "Discovers adapters on this Wi‑Fi (local control preferred).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(bottom = 12.dp)
@@ -237,11 +245,8 @@ fun ConnectScreen(
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            if (connection is ConnectionState.Discovering) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp
-                                )
+                            if (busy) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                             } else {
                                 Icon(Icons.Default.Search, contentDescription = null)
                                 Spacer(Modifier.size(8.dp))
@@ -249,7 +254,7 @@ fun ConnectScreen(
                             }
                         }
                         AnimatedVisibility(visible = gateways.isNotEmpty()) {
-                            Column(Modifier.padding(top = 12.dp)) {
+                            Column(modifier = Modifier.padding(top = 12.dp)) {
                                 gateways.forEach { gw ->
                                     GatewayRow(
                                         gateway = gw,
@@ -282,7 +287,7 @@ fun ConnectScreen(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                     shape = RoundedCornerShape(16.dp)
                 ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = ip,
                             onValueChange = { ip = it },
@@ -309,11 +314,7 @@ fun ConnectScreen(
                             enabled = !busy && ip.isNotBlank(),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            if (connection is ConnectionState.Connecting) {
-                                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                            } else {
-                                Text("Connect")
-                            }
+                            Text("Connect")
                         }
                     }
                 }
@@ -322,7 +323,7 @@ fun ConnectScreen(
             Spacer(Modifier.height(20.dp))
 
             Button(
-                onClick = onDemo,
+                onClick = onSimulator,
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth().height(52.dp),
                 shape = RoundedCornerShape(14.dp),
@@ -333,32 +334,27 @@ fun ConnectScreen(
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null)
                 Spacer(Modifier.size(8.dp))
-                Text("Try Demo Mode", fontWeight = FontWeight.Bold)
+                Text("Open Simulator", fontWeight = FontWeight.Bold)
             }
 
             Text(
-                "Demo simulates a full EasyTouch-style system — no hardware required.",
+                "Simulator is unmistakably labeled and never controls real equipment.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = 10.dp)
             )
 
-            if (connection is ConnectionState.Error) {
-                Spacer(Modifier.height(16.dp))
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text(
-                        connection.message,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(14.dp),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+            when (connection) {
+                is ConnectionStatus.ConnectionFailed -> {
+                    Spacer(Modifier.height(16.dp))
+                    ErrorCard(connection.message)
                 }
+                is ConnectionStatus.AuthenticationRequired -> {
+                    Spacer(Modifier.height(16.dp))
+                    ErrorCard("Login rejected. Check the remote access password.")
+                }
+                else -> Unit
             }
 
             Spacer(Modifier.height(40.dp))
@@ -367,7 +363,24 @@ fun ConnectScreen(
 }
 
 @Composable
-private fun GatewayRow(gateway: GatewayInfo, enabled: Boolean, onClick: () -> Unit) {
+private fun ErrorCard(message: String) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer
+        ),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Text(
+            message,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            modifier = Modifier.padding(14.dp),
+            style = MaterialTheme.typography.bodyMedium
+        )
+    }
+}
+
+@Composable
+private fun GatewayRow(gateway: DiscoveredGateway, enabled: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -379,8 +392,8 @@ private fun GatewayRow(gateway: GatewayInfo, enabled: Boolean, onClick: () -> Un
     ) {
         Icon(Icons.Default.Wifi, contentDescription = null, tint = PoolAccent)
         Spacer(Modifier.size(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(gateway.name, fontWeight = FontWeight.SemiBold)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(gateway.displayName, fontWeight = FontWeight.SemiBold)
             Text(
                 "${gateway.address}:${gateway.port}",
                 style = MaterialTheme.typography.bodySmall,

@@ -13,6 +13,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "PentairPoolControl"
-include(":app")
+rootProject.name = "WestCurrent"
 include(":app")

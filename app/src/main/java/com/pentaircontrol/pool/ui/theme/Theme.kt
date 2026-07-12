@@ -57,8 +57,8 @@ private val LightColors = lightColorScheme(
 )
 
 @Composable
-fun PentairPoolTheme(
-    darkTheme: Boolean = true, // Pool night vibe by default
+fun WestCurrentTheme(
+    darkTheme: Boolean = true, // Coastal night vibe by default
     content: @Composable () -> Unit
 ) {
     val colors = if (darkTheme || isSystemInDarkTheme()) DarkColors else LightColors
@@ -68,3 +68,10 @@ fun PentairPoolTheme(
         content = content
     )
 }
+
+/** @deprecated Use [WestCurrentTheme] */
+@Composable
+fun PentairPoolTheme(
+    darkTheme: Boolean = true,
+    content: @Composable () -> Unit
+) = WestCurrentTheme(darkTheme, content)
