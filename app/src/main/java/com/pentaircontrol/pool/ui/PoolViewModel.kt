@@ -12,11 +12,13 @@ import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.HeatMode
 import com.pentaircontrol.pool.domain.LightProgramId
+import com.pentaircontrol.pool.domain.LightTargetId
 import com.pentaircontrol.pool.domain.SiteSnapshot
+import com.pentaircontrol.pool.domain.Temperature
+import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.session.SiteSession
 import com.pentaircontrol.pool.settings.AndroidAppPreferencesStore
 import com.pentaircontrol.pool.settings.AppPreferencesStore
-import com.pentaircontrol.pool.settings.InMemoryAppPreferencesStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -52,8 +54,6 @@ class PoolViewModel(
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage
 
-    val savedSystemCode: String? get() = session.lastSavedSystemCode()
-
     fun discover() {
         viewModelScope.launch { session.discoverLocal() }
     }
@@ -66,8 +66,8 @@ class PoolViewModel(
         viewModelScope.launch { session.connectManual(ip, port, password) }
     }
 
-    fun connectRemote(systemCode: String, password: String, remember: Boolean = false) {
-        viewModelScope.launch { session.connectRemote(systemCode, password, remember) }
+    fun connectRemote(systemCode: String, password: String) {
+        viewModelScope.launch { session.connectRemote(systemCode, password) }
     }
 
     fun connectSimulator() {
@@ -78,6 +78,15 @@ class PoolViewModel(
         viewModelScope.launch { session.disconnect() }
     }
 
+    fun confirmTemperatureUnit(unit: TemperatureUnit) {
+        session.confirmSessionTemperatureUnit(unit)
+        _statusMessage.value = "Temperature unit set to ${when (unit) {
+            TemperatureUnit.FAHRENHEIT -> "°F"
+            TemperatureUnit.CELSIUS -> "°C"
+            TemperatureUnit.UNKNOWN -> "unknown"
+        }} for this session"
+    }
+
     fun toggleCircuit(circuitId: CircuitId, currentlyOn: Boolean) {
         viewModelScope.launch {
             val result = session.toggleCircuit(circuitId, currentlyOn)
@@ -85,7 +94,7 @@ class PoolViewModel(
         }
     }
 
-    fun setHeatSetPoint(bodyId: BodyId, temp: Int) {
+    fun setHeatSetPoint(bodyId: BodyId, temp: Temperature) {
         viewModelScope.launch {
             val result = session.setHeatSetPoint(bodyId, temp, elevatedConfirmed = false)
             if (!result.requiresConfirmation) {
@@ -117,9 +126,9 @@ class PoolViewModel(
         }
     }
 
-    fun sendLightProgram(programId: LightProgramId) {
+    fun sendLightProgram(programId: LightProgramId, targetId: LightTargetId? = null) {
         viewModelScope.launch {
-            publishResult(session.sendLightProgram(programId))
+            publishResult(session.sendLightProgram(programId, targetId))
         }
     }
 

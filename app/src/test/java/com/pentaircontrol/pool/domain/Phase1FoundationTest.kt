@@ -5,6 +5,7 @@ import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicIds
 import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicLightPrograms
 import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicMapper
 import com.pentaircontrol.pool.adapter.simulator.SimulatorAdapter
+import com.pentaircontrol.pool.adapter.simulator.SimulatorConnectionTarget
 import com.pentaircontrol.pool.data.BodyStatus
 import com.pentaircontrol.pool.data.Circuit
 import com.pentaircontrol.pool.data.PoolStatus
@@ -60,10 +61,8 @@ class Phase1FoundationTest {
 
     @Test
     fun domainHeatMode_hasNoProtocolNumericMappingProperties() {
-        // Domain only exposes semantic labels — no packet `code` API
         assertEquals("Heater", HeatMode.HEATER.label)
         assertEquals("Off", HeatMode.OFF.label)
-        // Mapping lives only in ScreenLogic adapter
         assertEquals(3, ScreenLogicHeatMapper.toProtocol(HeatMode.HEATER))
         assertEquals(HeatMode.HEATER, ScreenLogicHeatMapper.fromProtocol(3))
         assertEquals(0, ScreenLogicHeatMapper.toProtocol(HeatMode.OFF))
@@ -74,10 +73,10 @@ class Phase1FoundationTest {
         val programs = ScreenLogicLightPrograms.domainPrograms()
         assertTrue(programs.isNotEmpty())
         assertTrue(programs.all { it.adapterId == ScreenLogicIds.ADAPTER_ID })
+        assertTrue(programs.all { it.targetId == ScreenLogicLightPrograms.ALL_LIGHTS_TARGET_ID })
         val party = programs.find { it.displayName == "Party" }
         assertNotNull(party)
         assertEquals(5, ScreenLogicLightPrograms.protocolCode(party!!.id))
-        // Domain model has no LightCommand enum with codes
         assertTrue(DomainCommandKind.SEND_LIGHT_PROGRAM.name.contains("LIGHT"))
     }
 
@@ -93,6 +92,7 @@ class Phase1FoundationTest {
         assertEquals(BodyId("screenlogic:body:0"), snap.primaryPool()!!.id)
         assertEquals(CircuitId("screenlogic:circuit:500"), snap.circuits[0].id)
         assertTrue(snap.primaryPool()!!.id.value.startsWith("screenlogic:"))
+        assertEquals(ScreenLogicLightPrograms.ALL_LIGHTS_TARGET_ID, snap.lightTargets.first().id)
     }
 
     @Test
@@ -120,7 +120,7 @@ class Phase1FoundationTest {
             bodies = emptySet(),
             lights = emptySet()
         )
-        fake.connect(ConnectionTarget.Simulator())
+        fake.connect(SimulatorConnectionTarget())
         val snap = fake.snapshot.value!!
         assertTrue(snap.bodies.isEmpty() || snap.bodies.none { it.id.value.startsWith("screenlogic:") })
         assertTrue(snap.circuits.all { it.id.value.startsWith("fake:") })
@@ -171,7 +171,7 @@ class Phase1FoundationTest {
         session.connectSimulator()
         val spaId = session.site.value!!.primarySpa()!!.id
         val before = session.commandReceipts.value.size
-        val result = session.setHeatSetPoint(spaId, 102, elevatedConfirmed = false)
+        val result = session.setHeatSetPoint(spaId, Temperature.fahrenheit(102), elevatedConfirmed = false)
         assertTrue(result.requiresConfirmation)
         assertNull(result.receipt)
         assertEquals(before, session.commandReceipts.value.size)
@@ -200,10 +200,12 @@ class Phase1FoundationTest {
         )
         session.connectSimulator()
         val body = session.site.value!!.bodies.first().id
-        val result = session.setHeatSetPoint(body, 86)
+        val result = session.setHeatSetPoint(body, Temperature.fahrenheit(86))
         assertNotNull(result.rejectedReason)
-        assertTrue(result.rejectedReason!!.contains("does not support", ignoreCase = true) ||
-            result.rejectedReason!!.contains("heat", ignoreCase = true))
+        assertTrue(
+            result.rejectedReason!!.contains("does not support", ignoreCase = true) ||
+                result.rejectedReason!!.contains("heat", ignoreCase = true)
+        )
         session.disconnect()
     }
 
@@ -236,8 +238,10 @@ class Phase1FoundationTest {
         session.connectSimulator()
         val result = session.toggleCircuit(CircuitId("unknown:circuit"), currentlyOn = false)
         assertNotNull(result.rejectedReason)
-        assertTrue(result.rejectedReason!!.contains("not controllable", ignoreCase = true) ||
-            result.rejectedReason!!.contains("unknown", ignoreCase = true))
+        assertTrue(
+            result.rejectedReason!!.contains("not controllable", ignoreCase = true) ||
+                result.rejectedReason!!.contains("unknown", ignoreCase = true)
+        )
         session.disconnect()
     }
 
@@ -274,7 +278,6 @@ class Phase1FoundationTest {
         val programs = session.site.value!!.lightPrograms
         assertTrue(programs.isNotEmpty())
         assertTrue(programs.all { it.adapterId == SimulatorAdapter.ADAPTER_ID })
-        // Foreign ScreenLogic light id rejected
         val bad = session.sendLightProgram(ScreenLogicIds.lightProgram("party"))
         assertNotNull(bad.rejectedReason)
         session.disconnect()
@@ -285,7 +288,7 @@ class Phase1FoundationTest {
     @Test
     fun circuit_pendingToApplied_usesDomainIds() = runBlocking {
         val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5))
-        sim.connect(ConnectionTarget.Simulator())
+        sim.connect(SimulatorConnectionTarget())
         val orch = CommandOrchestrator(confirmTimeoutMs = 2_000, pollIntervalMs = 20)
         val id = SimulatorAdapter.circuitId("waterfall")
         val cmd = DomainCommand(
@@ -308,14 +311,15 @@ class Phase1FoundationTest {
     @Test
     fun light_command_isSentUnverified_notApplied() = runBlocking {
         val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5))
-        sim.connect(ConnectionTarget.Simulator())
+        sim.connect(SimulatorConnectionTarget())
         val orch = CommandOrchestrator(confirmTimeoutMs = 1_000, pollIntervalMs = 20)
         val programId = SimulatorAdapter.lightId("party")
         val result = orch.submit(
             DomainCommand(
                 UUID.randomUUID().toString(),
                 DomainCommandKind.SEND_LIGHT_PROGRAM,
-                lightProgramId = programId
+                lightProgramId = programId,
+                lightTargetId = SimulatorAdapter.PRIMARY_LIGHT_TARGET
             ),
             sim.connection.value,
             sim,
@@ -330,7 +334,7 @@ class Phase1FoundationTest {
     @Test
     fun writeSuccessWithoutStateChange_timesOut() = runBlocking {
         val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 0))
-        sim.connect(ConnectionTarget.Simulator())
+        sim.connect(SimulatorConnectionTarget())
         sim.armTimeoutNextCommand(0)
         val orch = CommandOrchestrator(confirmTimeoutMs = 300, pollIntervalMs = 40)
         val id = SimulatorAdapter.circuitId("cleaner")
@@ -347,7 +351,7 @@ class Phase1FoundationTest {
     @Test
     fun connectionLoss_preservesLastKnown() = runBlocking {
         val sim = SimulatorAdapter()
-        sim.connect(ConnectionTarget.Simulator())
+        sim.connect(SimulatorConnectionTarget())
         val before = sim.snapshot.value
         sim.forceConnectionLoss("drop")
         assertTrue(sim.connection.value is ConnectionStatus.StaleOrDegraded)
@@ -368,7 +372,8 @@ class Phase1FoundationTest {
             circuits = circuits.map { CircuitState(it, it.value, false) },
             lightPrograms = emptyList(),
             capabilities = caps,
-            source = ConnectionPath.SIMULATOR
+            source = ConnectionPath.SIMULATOR,
+            temperatureUnit = TemperatureUnit.FAHRENHEIT
         )
         return object : PoolSystemAdapter {
             override val adapterId = "fake"
@@ -378,7 +383,7 @@ class Phase1FoundationTest {
             private val _s = MutableStateFlow<SiteSnapshot?>(null)
             override val snapshot = _s.asStateFlow()
             override val capabilities = setOf(Capability.CIRCUIT_TOGGLE)
-            override suspend fun connect(target: ConnectionTarget) {
+            override suspend fun connect(target: AdapterConnectionTarget) {
                 _c.value = ConnectionStatus.Simulator("fake")
                 _s.value = snap
             }

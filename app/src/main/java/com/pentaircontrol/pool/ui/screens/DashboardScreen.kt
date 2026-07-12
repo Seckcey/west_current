@@ -102,7 +102,12 @@ fun DashboardScreen(site: SiteSnapshot, connection: ConnectionStatus) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            StatChip(Icons.Default.Air, "Air", "${site.airTemp}°", Modifier.weight(1f))
+            StatChip(
+                Icons.Default.Air,
+                "Air",
+                site.airTemp?.format() ?: "—",
+                Modifier.weight(1f)
+            )
             StatChip(
                 Icons.Default.LocalFireDepartment,
                 "Running",
@@ -210,12 +215,12 @@ private fun BodyCard(
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
-                    body.currentTemp?.let { "$it°" } ?: "—",
+                    body.currentTemp?.format() ?: "—",
                     fontSize = 40.sp,
                     fontWeight = FontWeight.Bold,
                     color = accent
                 )
-                val set = body.heatSetPoint?.let { "Set $it°" } ?: "No setpoint"
+                val set = body.heatSetPoint?.let { "Set ${it.format()}" } ?: "No setpoint"
                 val mode = body.heatMode?.label ?: "No heat"
                 Text(
                     "$set · $mode",

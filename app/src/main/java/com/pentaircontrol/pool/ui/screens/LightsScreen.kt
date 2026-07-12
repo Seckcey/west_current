@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.sp
 import com.pentaircontrol.pool.domain.LightActionCategory
 import com.pentaircontrol.pool.domain.LightProgram
 import com.pentaircontrol.pool.domain.LightProgramId
+import com.pentaircontrol.pool.domain.LightTargetId
 import com.pentaircontrol.pool.ui.theme.PoolAccent
 import com.pentaircontrol.pool.ui.theme.PoolAqua
 import com.pentaircontrol.pool.ui.theme.PoolCard
@@ -33,7 +34,7 @@ import com.pentaircontrol.pool.ui.theme.PoolWarm
 fun LightsScreen(
     programs: List<LightProgram>,
     controlsEnabled: Boolean,
-    onProgram: (LightProgramId) -> Unit
+    onProgram: (LightProgramId, LightTargetId) -> Unit
 ) {
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text(
@@ -45,7 +46,7 @@ fun LightsScreen(
             if (programs.isEmpty()) {
                 "No light programs available from the active adapter."
             } else if (controlsEnabled) {
-                "Programs come from the connected system. " +
+                "Programs and targets come from the connected system. " +
                     "Light actions are sent but not confirmed as applied — " +
                     "this controller does not report the active program."
             } else {
@@ -87,7 +88,7 @@ fun LightsScreen(
                     )
                 }
                 Button(
-                    onClick = { onProgram(program.id) },
+                    onClick = { onProgram(program.id, program.targetId) },
                     enabled = controlsEnabled,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),

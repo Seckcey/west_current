@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -22,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -33,6 +35,8 @@ import com.pentaircontrol.pool.domain.BodyId
 import com.pentaircontrol.pool.domain.BodyState
 import com.pentaircontrol.pool.domain.HeatMode
 import com.pentaircontrol.pool.domain.SiteSnapshot
+import com.pentaircontrol.pool.domain.Temperature
+import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.ui.theme.PoolAccent
 import com.pentaircontrol.pool.ui.theme.PoolCard
 import com.pentaircontrol.pool.ui.theme.PoolDeep
@@ -43,10 +47,13 @@ import com.pentaircontrol.pool.ui.theme.PoolWarm
 fun HeatScreen(
     site: SiteSnapshot,
     controlsEnabled: Boolean,
-    onSetPoint: (BodyId, Int) -> Unit,
-    onHeatMode: (BodyId, HeatMode) -> Unit
+    onSetPoint: (BodyId, Temperature) -> Unit,
+    onHeatMode: (BodyId, HeatMode) -> Unit,
+    onConfirmUnit: (TemperatureUnit) -> Unit = {}
 ) {
     val heatBodies = site.bodies.filter { it.supportsHeat }
+    val unitKnown = site.temperatureUnit != TemperatureUnit.UNKNOWN
+    val heatEnabled = controlsEnabled && unitKnown
 
     Column(
         modifier = Modifier
@@ -62,6 +69,34 @@ fun HeatScreen(
                 style = MaterialTheme.typography.bodyMedium
             )
         }
+        if (!unitKnown) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = PoolCard),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Confirm temperature unit",
+                        fontWeight = FontWeight.Bold,
+                        color = PoolWarm
+                    )
+                    Text(
+                        "This controller did not report °F or °C. Choose the scale used by your " +
+                            "equipment for this session. WestCurrent will not guess from locale or values.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { onConfirmUnit(TemperatureUnit.FAHRENHEIT) }) {
+                            Text("Use °F")
+                        }
+                        OutlinedButton(onClick = { onConfirmUnit(TemperatureUnit.CELSIUS) }) {
+                            Text("Use °C")
+                        }
+                    }
+                }
+            }
+        }
         if (heatBodies.isEmpty()) {
             Text(
                 "No heat-capable bodies on this system.",
@@ -73,7 +108,7 @@ fun HeatScreen(
                 BodyHeatCard(
                     body = body,
                     accent = if (body.kind.name == "SPA") PoolWarm else PoolAccent,
-                    enabled = controlsEnabled &&
+                    enabled = heatEnabled &&
                         body.id in site.capabilities.heatCapableBodies,
                     onSetPoint = { onSetPoint(body.id, it) },
                     onHeatMode = { onHeatMode(body.id, it) }
@@ -89,10 +124,11 @@ private fun BodyHeatCard(
     body: BodyState,
     accent: androidx.compose.ui.graphics.Color,
     enabled: Boolean,
-    onSetPoint: (Int) -> Unit,
+    onSetPoint: (Temperature) -> Unit,
     onHeatMode: (HeatMode) -> Unit
 ) {
-    val setPoint = body.heatSetPoint ?: 80
+    val setPoint = body.heatSetPoint
+        ?: Temperature(80, body.currentTemp?.unit ?: TemperatureUnit.UNKNOWN)
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -113,7 +149,7 @@ private fun BodyHeatCard(
             }
 
             Text(
-                "Current ${body.currentTemp?.let { "$it°" } ?: "—"} · reported setpoint ${setPoint}°",
+                "Current ${body.currentTemp?.format() ?: "—"} · reported setpoint ${setPoint.format()}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
@@ -125,21 +161,25 @@ private fun BodyHeatCard(
                 modifier = Modifier.padding(vertical = 8.dp)
             ) {
                 IconButton(
-                    onClick = { onSetPoint(setPoint - 1) },
+                    onClick = {
+                        onSetPoint(setPoint.copy(value = setPoint.value - 1))
+                    },
                     enabled = enabled,
                     colors = IconButtonDefaults.iconButtonColors(containerColor = PoolDeep)
                 ) {
                     Icon(Icons.Default.Remove, contentDescription = "Decrease")
                 }
                 Text(
-                    "$setPoint°",
+                    setPoint.format(),
                     fontSize = 36.sp,
                     fontWeight = FontWeight.Bold,
                     color = accent,
                     modifier = Modifier.padding(horizontal = 20.dp)
                 )
                 IconButton(
-                    onClick = { onSetPoint(setPoint + 1) },
+                    onClick = {
+                        onSetPoint(setPoint.copy(value = setPoint.value + 1))
+                    },
                     enabled = enabled,
                     colors = IconButtonDefaults.iconButtonColors(containerColor = PoolDeep)
                 ) {

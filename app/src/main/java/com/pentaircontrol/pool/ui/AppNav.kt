@@ -44,7 +44,10 @@ import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.HeatMode
 import com.pentaircontrol.pool.domain.LightProgramId
+import com.pentaircontrol.pool.domain.LightTargetId
 import com.pentaircontrol.pool.domain.SiteSnapshot
+import com.pentaircontrol.pool.domain.Temperature
+import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.session.SiteSession
 import com.pentaircontrol.pool.ui.screens.CircuitsScreen
 import com.pentaircontrol.pool.ui.screens.ConnectScreen
@@ -74,30 +77,30 @@ fun PoolApp(
     commandReceipts: List<CommandReceipt>,
     statusMessage: String?,
     pendingHeatConfirmation: SiteSession.PendingHeatConfirmation?,
-    savedSystemCode: String,
     onDiscover: () -> Unit,
     onConnect: (DiscoveredGateway, String) -> Unit,
     onManualConnect: (String, Int, String) -> Unit,
-    onRemoteConnect: (systemCode: String, password: String, remember: Boolean) -> Unit,
+    onRemoteConnect: (systemCode: String, password: String) -> Unit,
     onSimulator: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleCircuit: (CircuitId, Boolean) -> Unit,
-    onSetPoint: (BodyId, Int) -> Unit,
+    onSetPoint: (BodyId, Temperature) -> Unit,
     onHeatMode: (BodyId, HeatMode) -> Unit,
-    onLightProgram: (LightProgramId) -> Unit,
+    onLightProgram: (LightProgramId, LightTargetId) -> Unit,
     onConfirmElevatedHeat: () -> Unit,
     onCancelElevatedHeat: () -> Unit,
+    onConfirmTemperatureUnit: (TemperatureUnit) -> Unit,
     onClearStatusMessage: () -> Unit
 ) {
     val showMainShell = connection.isLiveConnected ||
         connection is ConnectionStatus.StaleOrDegraded ||
-        connection is ConnectionStatus.Reconnecting
+        connection is ConnectionStatus.Reconnecting ||
+        (connection is ConnectionStatus.ConnectionFailed && site != null)
 
     if (!showMainShell) {
         ConnectScreen(
             connection = connection,
             gateways = gateways,
-            savedSystemCode = savedSystemCode,
             onDiscover = onDiscover,
             onConnect = onConnect,
             onManualConnect = onManualConnect,
@@ -127,6 +130,7 @@ fun PoolApp(
                                 is ConnectionStatus.Simulator -> "WestCurrent · SIMULATOR"
                                 is ConnectionStatus.StaleOrDegraded -> "WestCurrent · STALE"
                                 is ConnectionStatus.Reconnecting -> "WestCurrent · Reconnecting"
+                                is ConnectionStatus.ConnectionFailed -> "WestCurrent · Offline"
                                 else -> "WestCurrent"
                             },
                             fontWeight = FontWeight.SemiBold
@@ -209,6 +213,22 @@ fun PoolApp(
                         style = MaterialTheme.typography.labelMedium
                     )
                 }
+                if (connection is ConnectionStatus.Reconnecting) {
+                    Text(
+                        "Reconnecting… last known state is still shown. Commands are paused.",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        color = PoolWarm,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                if (connection is ConnectionStatus.ConnectionFailed && site != null) {
+                    Text(
+                        "Connection lost after reconnect attempts · ${connection.message}",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        color = PoolWarm,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
                 pending?.let {
                     Text(
                         "Command pending: ${it.message ?: "waiting for equipment…"}",
@@ -236,7 +256,8 @@ fun PoolApp(
                             site = snapshot,
                             controlsEnabled = connection.isLiveConnected,
                             onSetPoint = onSetPoint,
-                            onHeatMode = onHeatMode
+                            onHeatMode = onHeatMode,
+                            onConfirmUnit = onConfirmTemperatureUnit
                         )
                         3 -> LightsScreen(
                             programs = snapshot.lightPrograms,
@@ -257,7 +278,7 @@ fun PoolApp(
             text = { Text(pendingHeat.reason) },
             confirmButton = {
                 TextButton(onClick = onConfirmElevatedHeat) {
-                    Text("Confirm ${pendingHeat.temperature}°")
+                    Text("Confirm ${pendingHeat.temperature.format()}")
                 }
             },
             dismissButton = {

@@ -37,21 +37,21 @@ class MainActivity : ComponentActivity() {
                         commandReceipts = receipts,
                         statusMessage = statusMessage,
                         pendingHeatConfirmation = pendingHeat,
-                        savedSystemCode = vm.savedSystemCode.orEmpty(),
                         onDiscover = vm::discover,
                         onConnect = vm::connect,
                         onManualConnect = vm::connectManual,
-                        onRemoteConnect = { code, pass, remember ->
-                            vm.connectRemote(code, pass, remember)
-                        },
+                        onRemoteConnect = { code, pass -> vm.connectRemote(code, pass) },
                         onSimulator = vm::connectSimulator,
                         onDisconnect = vm::disconnect,
                         onToggleCircuit = vm::toggleCircuit,
                         onSetPoint = vm::setHeatSetPoint,
                         onHeatMode = vm::setHeatMode,
-                        onLightProgram = vm::sendLightProgram,
+                        onLightProgram = { programId, targetId ->
+                            vm.sendLightProgram(programId, targetId)
+                        },
                         onConfirmElevatedHeat = vm::confirmElevatedHeat,
                         onCancelElevatedHeat = vm::cancelElevatedHeat,
+                        onConfirmTemperatureUnit = vm::confirmTemperatureUnit,
                         onClearStatusMessage = vm::clearStatusMessage
                     )
                 }

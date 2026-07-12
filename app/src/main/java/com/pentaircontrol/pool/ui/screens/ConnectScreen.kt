@@ -28,7 +28,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -63,18 +62,16 @@ import com.pentaircontrol.pool.ui.theme.PoolTeal
 fun ConnectScreen(
     connection: ConnectionStatus,
     gateways: List<DiscoveredGateway>,
-    savedSystemCode: String,
     onDiscover: () -> Unit,
     onConnect: (DiscoveredGateway, String) -> Unit,
     onManualConnect: (String, Int, String) -> Unit,
-    onRemoteConnect: (systemCode: String, password: String, remember: Boolean) -> Unit,
+    onRemoteConnect: (systemCode: String, password: String) -> Unit,
     onSimulator: () -> Unit
 ) {
     var ip by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("80") }
     var password by remember { mutableStateOf("") }
-    var systemCode by remember { mutableStateOf(savedSystemCode) }
-    var rememberCode by remember { mutableStateOf(false) }
+    var systemCode by remember { mutableStateOf("") }
     var showManual by remember { mutableStateOf(false) }
     var showLan by remember { mutableStateOf(false) }
 
@@ -154,7 +151,8 @@ fun ConnectScreen(
                     }
                     Text(
                         "System code is on the ScreenLogic protocol adapter label " +
-                            "(bottom right, 6 characters, e.g. A1-B2-C3).",
+                            "(bottom right, 6 characters, e.g. A1-B2-C3). " +
+                            "System codes and passwords are not saved on this device.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 6.dp, bottom = 14.dp)
@@ -179,18 +177,11 @@ fun ConnectScreen(
                         modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
                         colors = fieldColors()
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 4.dp)
-                    ) {
-                        Checkbox(checked = rememberCode, onCheckedChange = { rememberCode = it })
-                        Text("Remember system code on this device (app-private, not encrypted)", style = MaterialTheme.typography.bodySmall)
-                    }
 
                     Button(
-                        onClick = { onRemoteConnect(systemCode, password, rememberCode) },
+                        onClick = { onRemoteConnect(systemCode, password) },
                         enabled = !busy && systemCode.isNotBlank(),
-                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                        modifier = Modifier.fillMaxWidth().height(52.dp).padding(top = 12.dp),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = PoolAccent,
