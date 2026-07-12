@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PentairPoolControl" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#0A4D68</item>
+        <item name="android:navigationBarColor">#051C24</item>
+        <item name="android:windowBackground">#051C24</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

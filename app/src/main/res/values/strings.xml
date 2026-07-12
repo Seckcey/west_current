@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Pool Control</string>
+    <string name="connect_title">Connect to Pentair</string>
+    <string name="discover">Discover on LAN</string>
+    <string name="demo_mode">Try Demo Mode</string>
+    <string name="dashboard">Dashboard</string>
+    <string name="circuits">Circuits</string>
+    <string name="heat">Heat</string>
+    <string name="lights">Lights</string>
+    <string name="pool">Pool</string>
+    <string name="spa">Spa</string>
+    <string name="air_temp">Air</string>
+    <string name="disconnect">Disconnect</string>
+</resources>
