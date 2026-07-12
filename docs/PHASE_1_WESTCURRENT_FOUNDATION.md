@@ -136,18 +136,10 @@ On consecutive refresh failures (`failuresBeforeReconnect`, default **2**):
 
 **Not** a `refresh()` retry on the same TCP session.
 
-### Reconnect attempt and backoff policy
+### Reconnect attempt and backoff policy (superseded by Phase 1.3)
 
-| Parameter | Default | Injectable |
-|-----------|---------|------------|
-| `failuresBeforeReconnect` | 2 | yes |
-| `maxReconnectAttempts` | 3 | yes |
-| `reconnectBackoffMs(attemptIndex)` | `50 * (attemptIndex + 1)` ms | yes |
-
-- Bounded: never reconnect forever without state progression.
-- Single-flight: `AtomicBoolean` prevents overlapping reconnect jobs.
-- Exhausted attempts → `ConnectionFailed` while **preserving** last-known site data.
-- Passwords are not written to disk for reconnect.
+Phase 1.2 used short injectable delays. **Phase 1.3** introduced `ReconnectPolicy.PRODUCTION`
+with multi-second backoff (see Phase 1.3 section). Tests inject `ReconnectPolicy.FAST_TEST`.
 
 ### Light target model
 
@@ -235,21 +227,113 @@ Rejects: unknown units, mismatched command/body/system units, out-of-range value
 - Preferences: no system code/password persistence; stale clear; non-sensitive keys work
 - Reconnect: single failure preserves snapshot; repeated failures create new adapter + connect + disconnect old; commands rejected while reconnecting; bounded attempts; no concurrent reconnect; successful reconnect restores live
 
-### Known limitations remaining
+---
 
-- ScreenLogic still maps both pool and spa bodies from status when the panel reports them; true pool-only depends on panel payload / future filtering
-- Light programs cannot be state-confirmed on ScreenLogic (`SentUnverified`)
-- Preferences **not encrypted** (and system codes no longer stored at all)
-- Package name still `com.pentaircontrol.pool`
+## Phase 1.3 Final Lifecycle and Reliability Corrections
+
+Final merge-readiness correction pass for PR #1. No Phase 2 features.
+
+### ViewModel / session lifecycle ownership
+
+**Before:** `PoolViewModelFactory` created a free-floating `CoroutineScope(SupervisorJob() + Dispatchers.Default)` not owned by the ViewModel and never canceled.
+
+**After:**
+- `PoolViewModel` is constructed with `sessionFactory: (CoroutineScope) -> SiteSession`.
+- The factory receives **`viewModelScope`** only (no `GlobalScope`, no application-lifetime free-floating scope).
+- `onCleared()` calls `SiteSession.close()`.
+
+### Session close behavior
+
+`SiteSession.close()` is **idempotent** and safe after scope cancellation:
+
+1. Sets a closed-state flag (no further reconnect/install).
+2. Cancels poll and reconnect jobs; clears reconnect-in-flight.
+3. Under `NonCancellable` + `runBlocking`: disconnects adapter, clears target/factory/password references, clears confirmed temperature unit, clears orchestrator receipts, sets `Disconnected`.
+
+Repeated `close()` is a no-op. Closed sessions reject connect and command APIs with a clear message.
+
+### Closed-state protection
+
+- Delayed reconnect jobs check `closed` before installing a new adapter.
+- Successful connect after close disconnects the fresh adapter and does not install it.
+- Polling loop exits when closed.
+
+### Production reconnect timing
+
+`ReconnectPolicy.PRODUCTION` (default for production `SiteSession`):
+
+| Attempt index | Delay before attempt |
+|---------------|----------------------|
+| 0 | immediate (0 ms) |
+| 1 | ~2 s |
+| 2 | ~5 s |
+| 3 | ~10 s |
+
+- Failures before reconnect: **2**
+- Max attempts per cycle: **4**
+- Max single backoff cap: **30 s**
+- Single-flight reconnect (instrumented for tests)
+- Tests inject `ReconnectPolicy.FAST_TEST` or zero-delay policies
+
+### Explicit retry after exhausted reconnect
+
+After a bounded automatic cycle fails:
+
+- Last-known snapshot remains visible.
+- Connection becomes `ConnectionFailed`.
+- `canRetryConnection` is true while the in-memory target remains.
+- User may call `retryConnection()` (UI “Retry connection”) — single-flight, reuses target/password, no infinite background loop.
+- Disconnect/close clears the target (no credential retention after leave).
+
+### In-session temperature-unit preservation
+
+- Confirmed °F/°C is stored on **`SiteSession`** (memory only), not only on the adapter instance.
+- Successful reconnect to the **same** target re-applies the unit to the fresh adapter + snapshot.
+- Cleared on: manual disconnect, session close, connection to a different target, process death.
+- Never persisted; never inferred from locale/IP/magnitude.
+
+### Credential redaction
+
+- `ScreenLogicLocalTarget` / `ScreenLogicRemoteTarget` are ordinary classes with redacted `toString()` (`password=***`, masked system code in display label).
+- Connection failure messages never interpolate password-bearing targets.
+- `ScreenLogicAdapter` does not retain a password field after client construction.
+- `activeConnectionTargetForTest()` is test-only; production UI does not expose credential-bearing targets.
+
+### Strengthened deterministic tests
+
+| Weak / misleading (1.2) | Replacement assertion (1.3) |
+|-------------------------|-----------------------------|
+| `noConcurrentReconnectJobs` (no assert) | Instrumentation: max concurrent reconnect == 1; creations ≤ 1 + maxAttempts |
+| `reconnectAttemptsBounded` (loose end states) | Exact attempt count, `ConnectionFailed`, reconnect not in flight, snapshot preserved, all failed adapters disconnected |
+| “Remote” persistence via simulator | `connectRemote` with fake ScreenLogic factory; prefs free of code/password |
+| Handmade “ScreenLogic” reject | Real `ScreenLogicAdapter` rejects simulator target without network |
+| `screenLogic_lightStillSentUnverified` on simulator | Renamed to honest light/orchestrator unverified test |
+
+Also: lifecycle close tests, ViewModel clear → session close, production policy multi-second backoff values, unit survival across reconnect, credential `toString` tests, `SimulatorWalkthroughTest` checklist path.
+
+### Manual simulator walkthrough
+
+**Environment note:** This agent host had **no Android AVD** (`emulator -list-avds` empty) and **no attached device** (`adb devices` empty). On-device Compose UI could not be launched here.
+
+**Covered instead:** `SimulatorWalkthroughTest` end-to-end session path for Fahrenheit/Celsius labels, circuit Applied, elevated heat confirm, light SentUnverified, connection-loss snapshot, exhausted reconnect + explicit retry, disconnect/close without residual polling.
+
+Human reviewer should still smoke-test the APK once on an emulator/device before merge if UI polish is required.
+
+### Remaining limitations
+
+- ScreenLogic may still emit pool+spa body blocks from firmware
+- Lights remain `SentUnverified` on ScreenLogic
 - ScreenLogic temperature unit requires session confirmation (protocol gap)
-- No live hardware exercise in this correction pass
-- Reconnect uses short default backoff for testability; production timing may be tuned later
+- Preferences not encrypted (system codes not stored)
+- Package name still `com.pentaircontrol.pool`
+- On-device UI walkthrough not executed in this agent environment (no AVD/device)
+- No live pool hardware controlled
 
 ---
 
 ## Known limitations
 
-(See Phase 1.2 section for the authoritative list after 1.2.)
+(See Phase 1.3 section for the authoritative list.)
 
 ---
 
@@ -264,24 +348,27 @@ Rejects: unknown units, mismatched command/body/system units, out-of-range value
 
 ---
 
-## Phase 1 original goals (status after 1.2)
+## Phase 1 original goals (status after 1.3)
 
-| Goal | Status after 1.2 |
+| Goal | Status after 1.3 |
 |------|------------------|
 | Rebrand WestCurrent | Met |
-| Vendor-neutral domain | Met (no vendor login fields; unit-aware temps; light targets) |
+| Vendor-neutral domain | Met |
 | PoolSystemAdapter | Met |
 | ScreenLogicAdapter | Met |
-| SimulatorAdapter | Met (F/C + multi light target) |
-| Command lifecycle + confirmation | Met (+ SentUnverified) |
+| SimulatorAdapter | Met |
+| Command lifecycle + confirmation | Met |
 | Connection states + last-known | Met |
-| **Real bounded reconnection** | Met (Phase 1.2) |
+| Real bounded reconnection | Met (production multi-second policy + explicit retry) |
+| ViewModel lifecycle ownership | Met (viewModelScope + close) |
+| Temperature unit session survival | Met |
+| Credential redaction | Met |
 | Discovery fix | Met |
-| SafetyPolicy | Met (capabilities + units + light targets) |
-| Settings | Honest non-encryption; **no** system-code persistence |
+| SafetyPolicy | Met |
+| Settings | No system-code persistence; not encrypted |
 | UI on domain types | Met |
-| Tests | Expanded (Phase 1.2 suite) |
-| CI | GitHub Actions unit test + assembleDebug |
+| Tests | Phase 1.3 deterministic suite + walkthrough test |
+| CI | GitHub Actions |
 | Docs match code | This revision |
 
-**Ready for human merge review when CI is green and the PR is open — not self-approved as merged.** Do not treat Phase 1 as approved solely from this document.
+**Ready for final human merge approval when CI is green on the new head — not self-merged.** Do not treat Phase 1 as approved solely from this document.

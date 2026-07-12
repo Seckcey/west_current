@@ -25,8 +25,8 @@ import kotlinx.coroutines.sync.withLock
  * All protocol integers and packet codes stay inside this adapter + protocol package.
  *
  * Accepts only [ScreenLogicLocalTarget] and [ScreenLogicRemoteTarget].
- * Temperature unit is [TemperatureUnit.UNKNOWN] until the session confirms a unit
- * (protocol does not reliably report scale on the paths we decode — see [ScreenLogicMapper]).
+ * Password is passed into [ScreenLogicClient] only and is not retained on this adapter.
+ * Temperature unit is [TemperatureUnit.UNKNOWN] until the session confirms a unit.
  */
 class ScreenLogicAdapter : PoolSystemAdapter {
     override val adapterId: String = ScreenLogicIds.ADAPTER_ID
@@ -38,7 +38,6 @@ class ScreenLogicAdapter : PoolSystemAdapter {
     private var activeLabel: String = ""
     private var activeAddress: String = ""
     private var activePort: Int = 0
-    private var password: String = ""
     /** Session-confirmed unit; not inferred from protocol. */
     private var sessionTemperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN
 
@@ -57,7 +56,7 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         Capability.REMOTE_ACCESS
     )
 
-    /** Apply user-confirmed temperature unit for the remainder of this adapter session. */
+    /** Apply user-confirmed temperature unit for the remainder of this adapter instance. */
     fun confirmTemperatureUnit(unit: TemperatureUnit) {
         if (unit == TemperatureUnit.UNKNOWN) return
         sessionTemperatureUnit = unit
@@ -78,14 +77,16 @@ class ScreenLogicAdapter : PoolSystemAdapter {
             )
         }
         disconnectInternal()
+        // Do not reset session unit here if SiteSession re-applies after connect;
+        // default UNKNOWN until confirmTemperatureUnit is called.
         sessionTemperatureUnit = TemperatureUnit.UNKNOWN
         _connection.value = ConnectionStatus.Connecting
         try {
             when (target) {
                 is ScreenLogicLocalTarget -> {
-                    password = target.password
                     val gw = ScreenLogicMapper.discoveredToGatewayInfo(target.gateway, isRemote = false)
-                    val c = ScreenLogicClient(gw, password)
+                    // Password is not retained on this adapter after client construction.
+                    val c = ScreenLogicClient(gw, target.password)
                     c.connect()
                     client = c
                     activePath = ConnectionPath.LOCAL_LAN
@@ -101,9 +102,8 @@ class ScreenLogicAdapter : PoolSystemAdapter {
                     )
                 }
                 is ScreenLogicRemoteTarget -> {
-                    password = target.password
-                    val gwInfo = RemoteLogin.resolveGateway(target.systemCode)
-                    val c = ScreenLogicClient(gwInfo, password)
+                    val gwInfo = RemoteLogin.resolveGateway(target.systemCodeForConnect())
+                    val c = ScreenLogicClient(gwInfo, target.password)
                     try {
                         c.connect()
                     } catch (e: ScreenLogicException) {
@@ -135,6 +135,7 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         } catch (e: Exception) {
             client = null
             if (_connection.value !is ConnectionStatus.AuthenticationRequired) {
+                // Never include target object (may hold password) in the failure message.
                 _connection.value = ConnectionStatus.ConnectionFailed(
                     e.message ?: "Failed to connect via ScreenLogic"
                 )
@@ -145,6 +146,7 @@ class ScreenLogicAdapter : PoolSystemAdapter {
 
     override suspend fun disconnect() = mutex.withLock {
         disconnectInternal()
+        sessionTemperatureUnit = TemperatureUnit.UNKNOWN
         _connection.value = ConnectionStatus.Disconnected
     }
 
@@ -187,7 +189,6 @@ class ScreenLogicAdapter : PoolSystemAdapter {
                     val body = command.bodyId?.let { ScreenLogicIds.protocolBodyIndex(it) }
                         ?: error("Invalid body id for ScreenLogic")
                     val temp = command.temperature ?: error("temperature required")
-                    // Wire carries raw integer in controller's configured scale.
                     c.setHeatSetPoint(body, temp.value)
                 }
                 DomainCommandKind.SET_HEAT_MODE -> {

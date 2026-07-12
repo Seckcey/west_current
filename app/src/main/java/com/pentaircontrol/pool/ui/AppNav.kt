@@ -90,6 +90,8 @@ fun PoolApp(
     onConfirmElevatedHeat: () -> Unit,
     onCancelElevatedHeat: () -> Unit,
     onConfirmTemperatureUnit: (TemperatureUnit) -> Unit,
+    canRetryConnection: Boolean = false,
+    onRetryConnection: () -> Unit = {},
     onClearStatusMessage: () -> Unit
 ) {
     val showMainShell = connection.isLiveConnected ||
@@ -222,12 +224,18 @@ fun PoolApp(
                     )
                 }
                 if (connection is ConnectionStatus.ConnectionFailed && site != null) {
-                    Text(
-                        "Connection lost after reconnect attempts · ${connection.message}",
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                        color = PoolWarm,
-                        style = MaterialTheme.typography.labelMedium
-                    )
+                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                        Text(
+                            "Connection lost after reconnect attempts · ${connection.message}",
+                            color = PoolWarm,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        if (canRetryConnection) {
+                            TextButton(onClick = onRetryConnection) {
+                                Text("Retry connection", color = PoolAccent, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
                 }
                 pending?.let {
                     Text(

@@ -10,6 +10,8 @@ import com.pentaircontrol.pool.adapter.simulator.SimulatorConnectionTarget
 import com.pentaircontrol.pool.data.BodyStatus
 import com.pentaircontrol.pool.data.Circuit
 import com.pentaircontrol.pool.data.PoolStatus
+import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicAdapter
+import com.pentaircontrol.pool.session.ReconnectPolicy
 import com.pentaircontrol.pool.session.SiteSession
 import com.pentaircontrol.pool.settings.AppPreferencesStore
 import com.pentaircontrol.pool.settings.InMemoryAppPreferencesStore
@@ -328,7 +330,9 @@ class Phase12MergeReadinessTest {
     }
 
     @Test
-    fun screenLogic_lightStillSentUnverified() = runBlocking {
+    fun lightCommand_withoutReportedProgramChannel_isSentUnverified() = runBlocking {
+        // Orchestrator marks all light programs SentUnverified (no active-program channel).
+        // ScreenLogic target id is declared separately; this path uses the simulator adapter.
         val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5))
         sim.connect(SimulatorConnectionTarget())
         val orch = CommandOrchestrator(confirmTimeoutMs = 1_000, pollIntervalMs = 20)
@@ -342,29 +346,14 @@ class Phase12MergeReadinessTest {
             sim.connection.value, sim, sim.snapshot.value, sim.snapshot.value!!.capabilities
         )
         assertEquals(CommandLifecycle.SentUnverified, result.receipt!!.lifecycle)
-        assertTrue(ScreenLogicLightPrograms.ALL_LIGHTS_TARGET_ID.value.contains("screenlogic:lights:all"))
+        assertEquals(LightTargetId("screenlogic:lights:all"), ScreenLogicLightPrograms.ALL_LIGHTS_TARGET_ID)
     }
 
     // ——— Connection targets ———
 
     @Test
-    fun screenLogic_rejectsSimulatorTarget() = runBlocking {
-        val adapter = object : PoolSystemAdapter by throwingAdapter() {
-            override val adapterId = ScreenLogicIds.ADAPTER_ID
-            private val _c = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
-            override val connection: StateFlow<ConnectionStatus> = _c
-            private val _s = MutableStateFlow<SiteSnapshot?>(null)
-            override val snapshot: StateFlow<SiteSnapshot?> = _s
-            override suspend fun connect(target: AdapterConnectionTarget) {
-                if (target !is ScreenLogicLocalTarget && target !is ScreenLogicRemoteTarget) {
-                    _c.value = ConnectionStatus.ConnectionFailed("foreign")
-                    throw IllegalArgumentException("foreign target")
-                }
-            }
-            override suspend fun disconnect() {}
-            override suspend fun refresh() = error("n/a")
-            override suspend fun sendCommand(command: DomainCommand) {}
-        }
+    fun realScreenLogicAdapter_rejectsSimulatorTarget_withoutNetwork() = runBlocking {
+        val adapter = ScreenLogicAdapter()
         var threw = false
         try {
             adapter.connect(SimulatorConnectionTarget())
@@ -372,6 +361,7 @@ class Phase12MergeReadinessTest {
             threw = true
         }
         assertTrue(threw)
+        assertTrue(adapter.connection.value is ConnectionStatus.ConnectionFailed)
     }
 
     @Test
@@ -419,10 +409,10 @@ class Phase12MergeReadinessTest {
         assertEquals(ConnectionPath.REMOTE_MANUFACTURER, remote.path)
     }
 
-    // ——— Preferences ———
+    // ——— Preferences (non-sensitive + stale clear; remote path covered in Phase13) ———
 
     @Test
-    fun remoteConnect_doesNotPersistSystemCodeOrPassword() = runBlocking {
+    fun nonSensitivePreferences_work_andStaleKeysCleared() = runBlocking {
         val prefs = InMemoryAppPreferencesStore()
         prefs.putString(AppPreferencesStore.STALE_KEY_LAST_SYSTEM_CODE, "OLDCODE")
         prefs.putString(AppPreferencesStore.STALE_KEY_REMEMBER_SYSTEM_CODE, "1")
@@ -430,23 +420,29 @@ class Phase12MergeReadinessTest {
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
             settings = prefs,
             simulatorFactory = { SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5)) },
+            reconnectPolicy = ReconnectPolicy.FAST_TEST,
             pollIntervalMs = 60_000
         )
-        // init cleared stale keys
         assertNull(prefs.getString(AppPreferencesStore.STALE_KEY_LAST_SYSTEM_CODE))
         session.connectSimulator()
-        // Non-sensitive still works
         prefs.putString(AppPreferencesStore.KEY_PREFER_SIMULATOR_HINT, "1")
         assertEquals("1", prefs.getString(AppPreferencesStore.KEY_PREFER_SIMULATOR_HINT))
-        // No password keys ever
         assertNull(prefs.getString(AppPreferencesStore.STALE_KEY_LAST_PASSWORD))
-        // Active target is in memory only
-        assertNotNull(session.activeConnectionTarget())
+        assertNotNull(session.activeConnectionTargetForTest())
         session.disconnect()
-        assertNull(session.activeConnectionTarget())
+        assertNull(session.activeConnectionTargetForTest())
+        session.close()
     }
 
-    // ——— Reconnect ———
+    // ——— Reconnect (core; strengthened concurrent/bounded cases in Phase13) ———
+
+    private fun testPolicy(failuresBefore: Int = 2, maxAttempts: Int = 3) =
+        ReconnectPolicy(
+            failuresBeforeReconnect = failuresBefore,
+            maxAttempts = maxAttempts,
+            backoffBeforeAttemptMs = { 0L },
+            maxBackoffMs = 0L
+        )
 
     @Test
     fun oneRefreshFailure_preservesSnapshot_doesNotReconnectImmediately() = runBlocking {
@@ -461,14 +457,10 @@ class Phase12MergeReadinessTest {
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
             settings = InMemoryAppPreferencesStore(),
             screenLogicFactory = factory,
-            failuresBeforeReconnect = 2,
-            maxReconnectAttempts = 3,
-            reconnectBackoffMs = { 10 },
+            reconnectPolicy = testPolicy(failuresBefore = 2, maxAttempts = 3),
             pollIntervalMs = 60_000
         )
-        val target = SimulatorConnectionTarget() // foreign but our fake accepts any
-        // Use connectWithFactory with fake that accepts any target
-        session.connectWithFactory(target, factory)
+        session.connectWithFactory(SimulatorConnectionTarget(), factory)
         val before = session.site.value!!.asOfMs
         assertEquals(1, creations.get())
 
@@ -476,8 +468,8 @@ class Phase12MergeReadinessTest {
         session.refreshNow()
         assertTrue(session.connection.value is ConnectionStatus.StaleOrDegraded)
         assertEquals(before, session.site.value!!.asOfMs)
-        assertEquals(1, creations.get()) // no new adapter yet
-        session.disconnect()
+        assertEquals(1, creations.get())
+        session.close()
     }
 
     @Test
@@ -492,35 +484,28 @@ class Phase12MergeReadinessTest {
         val session = SiteSession(
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
             settings = InMemoryAppPreferencesStore(),
-            failuresBeforeReconnect = 2,
-            maxReconnectAttempts = 3,
-            reconnectBackoffMs = { 5 },
+            reconnectPolicy = testPolicy(failuresBefore = 2, maxAttempts = 3),
             pollIntervalMs = 60_000
         )
         session.connectWithFactory(SimulatorConnectionTarget(), factory)
         assertEquals(1, creations.get())
         val first = adapters.first()
-        val snapshotAsOf = session.site.value!!.asOfMs
 
         first.armFailRefresh()
         session.refreshNow()
         first.armFailRefresh()
         session.refreshNow()
 
-        // Wait for reconnect
         var waited = 0
-        while (session.isReconnectInFlight() && waited < 50) {
-            delay(20)
+        while (session.isReconnectInFlight() && waited < 100) {
+            delay(10)
             waited++
         }
-        delay(80)
         assertTrue(creations.get() >= 2)
         assertTrue(first.disconnectCount >= 1)
         assertTrue(adapters.last().connectCount >= 1)
-        // Last known preserved if reconnect still in progress or restored
         assertNotNull(session.site.value)
-        assertTrue(session.site.value!!.asOfMs >= snapshotAsOf || session.site.value != null)
-        session.disconnect()
+        session.close()
     }
 
     @Test
@@ -540,91 +525,6 @@ class Phase12MergeReadinessTest {
     }
 
     @Test
-    fun reconnectAttemptsBounded_preservesLastKnown() = runBlocking {
-        val creations = AtomicInteger(0)
-        val factory = {
-            creations.incrementAndGet()
-            FakeReconnectAdapter(id = creations.get(), alwaysFailConnect = creations.get() > 1)
-        }
-        val session = SiteSession(
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-            settings = InMemoryAppPreferencesStore(),
-            failuresBeforeReconnect = 1,
-            maxReconnectAttempts = 3,
-            reconnectBackoffMs = { 5 },
-            pollIntervalMs = 60_000
-        )
-        session.connectWithFactory(SimulatorConnectionTarget(), factory)
-        val known = session.site.value
-        assertNotNull(known)
-
-        // Force fail path: disconnect adapter simulation via fail refresh
-        // Need access to adapter — re-create with controllable instance
-        session.disconnect()
-
-        val badAdapters = mutableListOf<FakeReconnectAdapter>()
-        val badFactory = {
-            val a = FakeReconnectAdapter(
-                id = badAdapters.size + 1,
-                alwaysFailConnect = badAdapters.isNotEmpty()
-            )
-            badAdapters.add(a)
-            a
-        }
-        val session2 = SiteSession(
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-            settings = InMemoryAppPreferencesStore(),
-            failuresBeforeReconnect = 1,
-            maxReconnectAttempts = 3,
-            reconnectBackoffMs = { 5 },
-            pollIntervalMs = 60_000
-        )
-        session2.connectWithFactory(SimulatorConnectionTarget(), badFactory)
-        val preserved = session2.site.value!!.bodies.first().currentTemp
-        badAdapters.first().armFailRefresh()
-        session2.refreshNow()
-        delay(200)
-        // Exhausted reconnect — site still present
-        assertNotNull(session2.site.value)
-        assertEquals(preserved, session2.site.value!!.bodies.first().currentTemp)
-        assertTrue(
-            session2.connection.value is ConnectionStatus.ConnectionFailed ||
-                session2.connection.value is ConnectionStatus.Reconnecting ||
-                session2.connection.value is ConnectionStatus.StaleOrDegraded
-        )
-        // Bounded: first + at most 3 reconnect attempts
-        assertTrue(badAdapters.size <= 1 + 3)
-        session2.disconnect()
-    }
-
-    @Test
-    fun noConcurrentReconnectJobs() = runBlocking {
-        val adapters = mutableListOf<FakeReconnectAdapter>()
-        val factory = {
-            FakeReconnectAdapter(id = adapters.size + 1).also { adapters.add(it) }
-        }
-        val session = SiteSession(
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-            settings = InMemoryAppPreferencesStore(),
-            failuresBeforeReconnect = 1,
-            maxReconnectAttempts = 5,
-            reconnectBackoffMs = { 100 },
-            pollIntervalMs = 30
-        )
-        session.connectWithFactory(SimulatorConnectionTarget(), factory)
-        adapters.first().armFailRefresh()
-        session.refreshNow()
-        adapters.first().armFailRefresh()
-        // Second failure while reconnect may be in flight — should not stack jobs
-        session.refreshNow()
-        delay(50)
-        // Only one reconnect in flight at a time
-        // After settle
-        delay(400)
-        session.disconnect()
-    }
-
-    @Test
     fun successfulReconnect_installsNewAdapterAndLiveStatus() = runBlocking {
         val adapters = mutableListOf<FakeReconnectAdapter>()
         val factory = {
@@ -633,20 +533,22 @@ class Phase12MergeReadinessTest {
         val session = SiteSession(
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
             settings = InMemoryAppPreferencesStore(),
-            failuresBeforeReconnect = 1,
-            maxReconnectAttempts = 3,
-            reconnectBackoffMs = { 5 },
+            reconnectPolicy = testPolicy(failuresBefore = 1, maxAttempts = 3),
             pollIntervalMs = 60_000
         )
         session.connectWithFactory(SimulatorConnectionTarget(), factory)
         assertTrue(session.connection.value.isLiveConnected)
         adapters.first().armFailRefresh()
         session.refreshNow()
-        delay(150)
+        var waited = 0
+        while (session.isReconnectInFlight() && waited < 100) {
+            delay(10)
+            waited++
+        }
         assertTrue(adapters.size >= 2)
         assertTrue(session.connection.value.isLiveConnected)
         assertTrue(adapters.last().connectCount >= 1)
-        session.disconnect()
+        session.close()
     }
 
     // ——— Phase 1.1 regression with new types ———

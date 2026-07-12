@@ -19,6 +19,7 @@ import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.session.SiteSession
 import com.pentaircontrol.pool.settings.AndroidAppPreferencesStore
 import com.pentaircontrol.pool.settings.AppPreferencesStore
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -27,10 +28,18 @@ import kotlinx.coroutines.launch
 
 /**
  * UI ViewModel — domain types only. No protocol models or packet codes.
+ *
+ * [sessionFactory] receives [viewModelScope] so all session work is canceled when the
+ * ViewModel is cleared. [onCleared] also calls [SiteSession.close] for adapter teardown
+ * (disconnect runs under NonCancellable after scope cancellation).
+ *
+ * Do not use GlobalScope or an application-lifetime free-floating scope.
  */
 class PoolViewModel(
-    private val session: SiteSession
+    sessionFactory: (CoroutineScope) -> SiteSession
 ) : ViewModel() {
+
+    private val session: SiteSession = sessionFactory(viewModelScope)
 
     val connection: StateFlow<ConnectionStatus> = session.connection
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ConnectionStatus.Disconnected)
@@ -51,8 +60,14 @@ class PoolViewModel(
         session.pendingConfirmation
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    val canRetryConnection: StateFlow<Boolean> = session.canRetryConnection
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage
+
+    /** Test hook: inspect the bound session. */
+    internal fun sessionForTest(): SiteSession = session
 
     fun discover() {
         viewModelScope.launch { session.discoverLocal() }
@@ -76,6 +91,16 @@ class PoolViewModel(
 
     fun disconnect() {
         viewModelScope.launch { session.disconnect() }
+    }
+
+    /** Explicit user retry after automatic reconnect exhaustion (same in-memory target). */
+    fun retryConnection() {
+        viewModelScope.launch {
+            val ok = session.retryConnection()
+            if (!ok && session.lastError.value != null) {
+                _statusMessage.value = session.lastError.value
+            }
+        }
     }
 
     fun confirmTemperatureUnit(unit: TemperatureUnit) {
@@ -155,6 +180,17 @@ class PoolViewModel(
     fun clearStatusMessage() {
         _statusMessage.value = null
     }
+
+    override fun onCleared() {
+        session.close()
+        super.onCleared()
+    }
+
+    /** Test-only: invoke the same cleanup path as [onCleared]. */
+    @androidx.annotation.VisibleForTesting
+    fun clearForTest() {
+        onCleared()
+    }
 }
 
 class PoolViewModelFactory(
@@ -163,12 +199,8 @@ class PoolViewModelFactory(
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         val settings: AppPreferencesStore = AndroidAppPreferencesStore(application)
-        val session = SiteSession(
-            scope = kotlinx.coroutines.CoroutineScope(
-                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default
-            ),
-            settings = settings
-        )
-        return PoolViewModel(session) as T
+        return PoolViewModel { scope ->
+            SiteSession(scope = scope, settings = settings)
+        } as T
     }
 }
