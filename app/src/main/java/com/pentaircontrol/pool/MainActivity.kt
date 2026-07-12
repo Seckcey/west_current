@@ -79,6 +79,7 @@ class MainActivity : ComponentActivity() {
                         onConfirmElevatedHeat = vm::confirmElevatedHeat,
                         onCancelElevatedHeat = vm::cancelElevatedHeat,
                         onConfirmTemperatureUnit = vm::confirmTemperatureUnit,
+                        onForgetSavedTemperatureUnit = vm::forgetSavedTemperatureUnit,
                         canRetryConnection = canRetry,
                         onRetryConnection = vm::retryConnection,
                         onClearStatusMessage = vm::clearStatusMessage

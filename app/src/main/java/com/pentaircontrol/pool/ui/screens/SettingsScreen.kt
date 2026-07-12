@@ -63,6 +63,7 @@ fun SettingsScreen(
     onRetry: () -> Unit,
     onDisconnect: () -> Unit,
     onConfirmUnit: (TemperatureUnit) -> Unit,
+    onForgetSavedUnit: () -> Unit = {},
     receipts: List<CommandReceipt>
 ) {
     Column(
@@ -104,7 +105,7 @@ fun SettingsScreen(
             }
         }
 
-        // Temperature units
+        // Temperature units (per-controller; never inferred)
         SettingsCard(title = "Temperature") {
             when {
                 site == null -> Text(
@@ -112,15 +113,43 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                site.temperatureUnit == TemperatureUnit.UNKNOWN ->
+                site.temperatureUnit == TemperatureUnit.UNKNOWN -> {
+                    Text(
+                        "Confirm °F or °C for this controller. WestCurrent saves your choice " +
+                            "for this pool only (not your system code or password).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
                     TemperatureUnitCard(onConfirmUnit)
-                else -> Text(
-                    "Temperatures are shown in ${
-                        if (site.temperatureUnit == TemperatureUnit.CELSIUS) "Celsius (°C)"
-                        else "Fahrenheit (°F)"
-                    }, as reported or confirmed for this session.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
+                }
+                else -> {
+                    Text(
+                        "Temperatures for this controller are shown in ${
+                            if (site.temperatureUnit == TemperatureUnit.CELSIUS) "Celsius (°C)"
+                            else "Fahrenheit (°F)"
+                        }.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Change scale",
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(top = 10.dp, bottom = 4.dp)
+                    )
+                    TemperatureUnitCard(onConfirmUnit)
+                    TextButton(
+                        onClick = onForgetSavedUnit,
+                        modifier = Modifier.padding(top = 4.dp)
+                    ) {
+                        Text("Forget saved temperature scale")
+                    }
+                    Text(
+                        "Removes only this controller's saved scale. " +
+                            "You will be asked again next time.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 

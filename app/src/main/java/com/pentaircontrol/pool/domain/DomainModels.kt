@@ -336,9 +336,11 @@ data class SiteSnapshot(
     fun primaryPool(): BodyState? = bodies.find { it.kind == BodyKind.POOL }
     fun primarySpa(): BodyState? = bodies.find { it.kind == BodyKind.SPA }
 
-    /** Re-label all temperatures with a confirmed unit (raw values unchanged). */
+    /**
+     * Re-label all temperatures with an explicit unit (raw numeric values unchanged).
+     * [TemperatureUnit.UNKNOWN] is allowed when forgetting a saved scale for this session.
+     */
     fun withConfirmedUnit(unit: TemperatureUnit): SiteSnapshot {
-        if (unit == TemperatureUnit.UNKNOWN) return this
         fun Temperature?.relabel(): Temperature? = this?.copy(unit = unit)
         return copy(
             temperatureUnit = unit,

@@ -1,0 +1,219 @@
+package com.pentaircontrol.pool.protocol
+
+/**
+ * Deterministic decoder for ScreenLogic CTRLCONFIG_ANSWER payloads.
+ *
+ * Layout aligned with community reference (screenlogicpy `decode_pool_config`):
+ *
+ * ```
+ * u32 controllerId
+ * 2 × { u8 minSet, u8 maxSet }   // body setpoint limits
+ * u8 isCelsius
+ * u8 controllerType
+ * u8 hardwareType
+ * u8 controllerData
+ * u32 equipmentFlags
+ * SL-string defaultCircuitName
+ * u32 circuitCount
+ * circuitCount × {
+ *   i32 circuitId
+ *   SL-string name
+ *   u8 nameIndex, function, interface, flags
+ *   u8 colorSet, colorPos, colorStagger, deviceId
+ *   u16 defaultRuntime
+ *   u8 pad, u8 pad
+ * }
+ * u32 colorCount
+ * colorCount × { SL-string colorName, u32 r, u32 g, u32 b }
+ * …
+ * ```
+ *
+ * Circuit names are accepted **only** when paired with a circuit ID from a structured
+ * circuit record. Arbitrary length-prefixed strings (including light color names such as
+ * Cyan / Green that appear later in the color table) are never assigned by position.
+ *
+ * On any parse failure, returns an empty name map so callers keep safe ID fallbacks.
+ */
+object ControllerConfigDecoder {
+
+    data class Result(
+        val circuitNamesById: Map<Int, String>,
+        /** Protocol reports unit when present; callers may still require user confirmation. */
+        val isCelsius: Boolean?,
+        val circuitCount: Int,
+        val colorNames: List<String>
+    ) {
+        companion object {
+            val EMPTY = Result(emptyMap(), null, 0, emptyList())
+        }
+    }
+
+    /**
+     * Decode circuit ID → configured name pairs from a CTRLCONFIG payload.
+     * Never throws; malformed/truncated data yields [Result.EMPTY] or a partial safe map.
+     */
+    fun decode(payload: ByteArray): Result {
+        if (payload.size < 20) return Result.EMPTY
+        return try {
+            decodeStrict(payload)
+        } catch (_: Exception) {
+            Result.EMPTY
+        }
+    }
+
+    /**
+     * Safe circuit display name: prefer validated configured name, else known EasyTouch-style
+     * fallbacks, else "Circuit {id}". Never invents names from string order.
+     */
+    fun displayName(circuitId: Int, configured: Map<Int, String>): String {
+        configured[circuitId]?.let { raw ->
+            val cleaned = sanitizeName(raw)
+            if (cleaned != null) return cleaned
+        }
+        return fallbackName(circuitId)
+    }
+
+    fun fallbackName(circuitId: Int): String = when (circuitId) {
+        500 -> "Spa"
+        501 -> "Waterfall"
+        502 -> "Pool Light"
+        503 -> "Spa Light"
+        504 -> "Cleaner"
+        505 -> "Pool Low"
+        506 -> "Yard Light"
+        507 -> "Aux 6"
+        508 -> "Pool High"
+        510 -> "Feature 1"
+        511 -> "Feature 2"
+        512 -> "Feature 3"
+        513 -> "Feature 4"
+        514 -> "Feature 5"
+        515 -> "Feature 6"
+        516 -> "Feature 7"
+        517 -> "Feature 8"
+        519 -> "AuxEx"
+        else -> "Circuit $circuitId"
+    }
+
+    private fun decodeStrict(payload: ByteArray): Result {
+        val r = SlMessage.Reader(payload)
+        r.readUInt32() // controllerId
+        // Two body min/max setpoint pairs
+        repeat(2) {
+            r.readUInt8()
+            r.readUInt8()
+        }
+        val isCelsiusByte = r.readUInt8()
+        r.readUInt8() // controllerType
+        r.readUInt8() // hardwareType
+        r.readUInt8() // controllerData
+        r.readUInt32() // equipmentFlags
+        r.readSlString() // default circuit name (unused for mapping)
+
+        val circuitCount = r.readUInt32().coerceIn(0, 128)
+        val names = linkedMapOf<Int, String>()
+        repeat(circuitCount) {
+            if (r.remaining() < 8) return@repeat
+            val circuitId = r.readInt32()
+            val name = sanitizeName(r.readSlString())
+            // Structured fields after name — required to stay aligned
+            r.readUInt8() // nameIndex
+            r.readUInt8() // function
+            r.readUInt8() // interface
+            r.readUInt8() // flags
+            r.readUInt8() // colorSet
+            r.readUInt8() // colorPos
+            r.readUInt8() // colorStagger
+            r.readUInt8() // deviceId
+            if (r.remaining() >= 2) r.readUInt16() else return@repeat // defaultRuntime
+            if (r.remaining() >= 2) {
+                r.readUInt8()
+                r.readUInt8()
+            }
+            if (name != null && circuitId in 1..10_000) {
+                names[circuitId] = name
+            }
+        }
+
+        // Color table follows circuits — parse only to keep alignment for tests that
+        // include color names; never assign color names to circuit IDs.
+        val colorNames = mutableListOf<String>()
+        if (r.remaining() >= 4) {
+            val colorCount = r.readUInt32().coerceIn(0, 64)
+            repeat(colorCount) {
+                if (r.remaining() < 8) return@repeat
+                val colorName = r.readSlString()
+                colorNames += colorName
+                if (r.remaining() >= 12) {
+                    r.readUInt32()
+                    r.readUInt32()
+                    r.readUInt32()
+                }
+            }
+        }
+
+        return Result(
+            circuitNamesById = names,
+            isCelsius = isCelsiusByte != 0,
+            circuitCount = circuitCount,
+            colorNames = colorNames
+        )
+    }
+
+    private fun sanitizeName(raw: String): String? {
+        val t = raw.trim().trim { it == '\u0000' }
+        if (t.isEmpty() || t.length > 40) return null
+        if (!t.any { it.isLetter() }) return null
+        if (!t.all { it.code in 32..126 }) return null
+        return t
+    }
+
+    // --- Test fixture builder (structured, not heuristic) ---
+
+    /**
+     * Build a minimal CTRLCONFIG-style payload for unit tests.
+     * [circuits] are ordered (id, name) records.
+     * [colors] are color-table names that must not become circuit labels.
+     */
+    fun buildFixture(
+        circuits: List<Pair<Int, String>>,
+        colors: List<String> = emptyList(),
+        isCelsius: Boolean = false
+    ): ByteArray {
+        val parts = ArrayList<ByteArray>()
+        parts += packU32(1) // controllerId
+        parts += byteArrayOf(40, 104, 40, 104) // min/max ×2
+        parts += byteArrayOf(if (isCelsius) 1 else 0, 0, 0, 0) // unit + types + data
+        parts += packU32(0) // equipment flags
+        parts += SlMessage.encodeSlString("Circuit")
+        parts += packU32(circuits.size)
+        for ((id, name) in circuits) {
+            parts += packI32(id)
+            parts += SlMessage.encodeSlString(name)
+            parts += byteArrayOf(0, 0, 0, 0) // nameIndex, function, interface, flags
+            parts += byteArrayOf(0, 0, 0, 0) // color + deviceId
+            parts += packU16(0) // runtime
+            parts += byteArrayOf(0, 0) // pad
+        }
+        parts += packU32(colors.size)
+        for (c in colors) {
+            parts += SlMessage.encodeSlString(c)
+            parts += packU32(0)
+            parts += packU32(0)
+            parts += packU32(0)
+        }
+        val total = parts.sumOf { it.size }
+        val out = ByteArray(total)
+        var o = 0
+        for (p in parts) {
+            System.arraycopy(p, 0, out, o, p.size)
+            o += p.size
+        }
+        return out
+    }
+
+    private fun packU32(v: Int): ByteArray = SlMessage.packUInt32(v)
+    private fun packI32(v: Int): ByteArray = SlMessage.packUInt32(v)
+    private fun packU16(v: Int): ByteArray =
+        byteArrayOf((v and 0xFF).toByte(), ((v shr 8) and 0xFF).toByte())
+}

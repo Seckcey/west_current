@@ -158,21 +158,28 @@ class ScreenLogicClient(
     }
 
     /**
-     * Best-effort controller config to learn circuit names.
-     * Full parse is large; we extract name strings where possible.
+     * Best-effort controller config for structured circuit ID→name mapping.
+     * Uses [ControllerConfigDecoder] — never sequential string assignment.
      */
     suspend fun refreshControllerConfig() = withContext(Dispatchers.IO) {
         ensureConnected()
         try {
-            // node-screenlogic sends two u32 zeros for controller config
+            // node-screenlogic / screenlogicpy send two u32 zeros for controller config
             val payload = request(
                 MessageCodes.CTRLCONFIG_QUERY,
                 SlMessage.packUInt32x2(0, 0)
             )
-            parseCircuitNames(payload)
+            applyControllerConfig(payload)
         } catch (_: Exception) {
-            // Non-fatal — status still works with default names
+            // Non-fatal — status still works with safe ID fallback names
         }
+    }
+
+    /** Test/internal: apply a CTRLCONFIG payload without network. */
+    fun applyControllerConfig(payload: ByteArray) {
+        val decoded = ControllerConfigDecoder.decode(payload)
+        circuitNames.clear()
+        circuitNames.putAll(decoded.circuitNamesById)
     }
 
     suspend fun setCircuitState(circuitId: Int, on: Boolean) = withContext(Dispatchers.IO) {
@@ -267,45 +274,6 @@ class ScreenLogicClient(
             off += n
         }
         return buf
-    }
-
-    private fun parseCircuitNames(payload: ByteArray) {
-        // Heuristic: walk payload looking for SL strings that look like circuit names.
-        // Full config decode is large; names are often length-prefixed ASCII near circuit blocks.
-        val r = SlMessage.Reader(payload)
-        val candidates = mutableListOf<String>()
-        try {
-            while (r.remaining() >= 8) {
-                val mark = r.offset
-                try {
-                    val maybeLen = ByteBufferSafe.readInt(payload, mark)
-                    if (maybeLen in 3..32 && mark + 4 + maybeLen <= payload.size) {
-                        val s = String(payload, mark + 4, maybeLen, Charsets.US_ASCII)
-                        if (s.all { it.code in 32..126 } && s.any { it.isLetter() }) {
-                            candidates += s
-                            r.skip(4 + maybeLen + SlMessage.slackForAlignment(maybeLen))
-                            continue
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-                r.skip(1)
-            }
-        } catch (_: Exception) {
-        }
-        // Map sequential names onto known circuit id ranges if we have status later
-        candidates.take(20).forEachIndexed { index, name ->
-            circuitNames[500 + index] = name
-        }
-    }
-
-    private object ByteBufferSafe {
-        fun readInt(data: ByteArray, offset: Int): Int {
-            return (data[offset].toInt() and 0xFF) or
-                ((data[offset + 1].toInt() and 0xFF) shl 8) or
-                ((data[offset + 2].toInt() and 0xFF) shl 16) or
-                ((data[offset + 3].toInt() and 0xFF) shl 24)
-        }
     }
 }
 

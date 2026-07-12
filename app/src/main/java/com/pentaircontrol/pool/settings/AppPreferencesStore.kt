@@ -39,6 +39,13 @@ interface AppPreferencesStore {
 
         /** Non-sensitive display preference: appearance choice ("system" | "light" | "dark"). */
         const val KEY_APPEARANCE = "westcurrent.appearance"
+
+        /**
+         * Per-controller temperature unit keys use prefix
+         * `westcurrent.controller_temp_unit.` + opaque digest (see [ControllerTempUnitStore]).
+         * Never store system codes or passwords.
+         */
+        const val KEY_PREFIX_CONTROLLER_TEMP_UNIT = "westcurrent.controller_temp_unit."
     }
 }
 

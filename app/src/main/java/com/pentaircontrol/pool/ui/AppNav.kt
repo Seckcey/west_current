@@ -109,6 +109,7 @@ fun PoolApp(
     onConfirmElevatedHeat: () -> Unit,
     onCancelElevatedHeat: () -> Unit,
     onConfirmTemperatureUnit: (TemperatureUnit) -> Unit,
+    onForgetSavedTemperatureUnit: () -> Unit = {},
     canRetryConnection: Boolean = false,
     onRetryConnection: () -> Unit = {},
     onClearStatusMessage: (String?) -> Unit
@@ -303,6 +304,7 @@ fun PoolApp(
                             onRetry = onRetryConnection,
                             onDisconnect = onDisconnect,
                             onConfirmUnit = onConfirmTemperatureUnit,
+                            onForgetSavedUnit = onForgetSavedTemperatureUnit,
                             receipts = commandReceipts
                         )
                     }

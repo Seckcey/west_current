@@ -56,9 +56,11 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         Capability.REMOTE_ACCESS
     )
 
-    /** Apply user-confirmed temperature unit for the remainder of this adapter instance. */
+    /**
+     * Apply session temperature unit for the remainder of this adapter instance.
+     * [TemperatureUnit.UNKNOWN] clears confirmation (e.g. after "forget saved scale").
+     */
     fun confirmTemperatureUnit(unit: TemperatureUnit) {
-        if (unit == TemperatureUnit.UNKNOWN) return
         sessionTemperatureUnit = unit
         _snapshot.value = _snapshot.value?.withConfirmedUnit(unit)
     }

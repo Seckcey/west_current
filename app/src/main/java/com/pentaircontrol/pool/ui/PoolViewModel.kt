@@ -126,7 +126,13 @@ class PoolViewModel(
             TemperatureUnit.FAHRENHEIT -> "°F"
             TemperatureUnit.CELSIUS -> "°C"
             TemperatureUnit.UNKNOWN -> "unknown"
-        }} for this session"
+        }} for this controller"
+    }
+
+    /** Forget saved temperature scale for the connected controller only. */
+    fun forgetSavedTemperatureUnit() {
+        session.forgetSavedTemperatureUnit()
+        _statusMessage.value = "Saved temperature scale forgotten for this controller"
     }
 
     fun toggleCircuit(circuitId: CircuitId, currentlyOn: Boolean) {

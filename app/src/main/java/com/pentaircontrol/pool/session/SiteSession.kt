@@ -25,6 +25,8 @@ import com.pentaircontrol.pool.domain.SystemCapabilities
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.settings.AppPreferencesStore
+import com.pentaircontrol.pool.settings.ControllerIdentity
+import com.pentaircontrol.pool.settings.ControllerTempUnitStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -93,9 +95,13 @@ class SiteSession(
 
     /**
      * User-confirmed temperature unit for the **current** connection session.
-     * Survives reconnect to the same target; cleared on disconnect, close, or new target.
+     * Survives automatic reconnect to the same target; restored from per-controller prefs
+     * on connect; cleared from memory on disconnect/close (prefs retained until forgotten).
      */
     private val confirmedTemperatureUnit = AtomicReference<TemperatureUnit?>(null)
+
+    /** Opaque controller key for the active target (null for simulator / unsupported). */
+    private val activeControllerKey = AtomicReference<String?>(null)
 
     private val lastReconnectAttempts = AtomicInteger(0)
 
@@ -244,8 +250,11 @@ class SiteSession(
         _lastReject.value = null
         _canRetryConnection.value = false
         consecutiveRefreshFailures = 0
-        // New target starts a new unit context (do not inherit prior system's unit).
+        // New target: clear in-memory unit, then restore only this controller's saved preference.
         confirmedTemperatureUnit.set(null)
+        val controllerKey = ControllerIdentity.opaqueKey(target)
+        activeControllerKey.set(controllerKey)
+        restoreSavedTemperatureUnit(controllerKey)
         activeTargetRef.set(target)
         activeFactoryRef.set(factory)
         _connection.value = ConnectionStatus.Connecting
@@ -294,9 +303,38 @@ class SiteSession(
             a.confirmTemperatureUnit(unit)
         }
         _site.value = _site.value?.withConfirmedUnit(unit)
+        // Persist for this controller only (opaque key — never system code / password).
+        activeControllerKey.get()?.let { key ->
+            ControllerTempUnitStore.save(settings, key, unit)
+        }
+    }
+
+    /**
+     * Clears the saved temperature scale for the currently connected controller only.
+     * Session unit reverts to UNKNOWN until the user confirms again.
+     */
+    fun forgetSavedTemperatureUnit() {
+        if (closed.get()) return
+        activeControllerKey.get()?.let { key ->
+            ControllerTempUnitStore.clear(settings, key)
+        }
+        confirmedTemperatureUnit.set(null)
+        val a = adapterRef.get()
+        if (a is ScreenLogicAdapter) {
+            a.confirmTemperatureUnit(TemperatureUnit.UNKNOWN)
+        }
+        _site.value = _site.value?.withConfirmedUnit(TemperatureUnit.UNKNOWN)
     }
 
     fun sessionConfirmedTemperatureUnit(): TemperatureUnit? = confirmedTemperatureUnit.get()
+
+    fun hasSavedTemperatureUnitForActiveController(): Boolean {
+        val key = activeControllerKey.get() ?: return false
+        return ControllerTempUnitStore.load(settings, key) != null
+    }
+
+    @VisibleForTesting
+    fun activeControllerKeyForTest(): String? = activeControllerKey.get()
 
     /**
      * Invalidates the current generation, cancels reconnect/retry, stops poll,
@@ -683,6 +721,14 @@ class SiteSession(
         activeTargetRef.set(null)
         activeFactoryRef.set(null)
         confirmedTemperatureUnit.set(null)
+        activeControllerKey.set(null)
+        // Preference store retains per-controller unit; do not wipe it on disconnect.
+    }
+
+    private fun restoreSavedTemperatureUnit(controllerKey: String?) {
+        if (controllerKey == null) return
+        val saved = ControllerTempUnitStore.load(settings, controllerKey) ?: return
+        confirmedTemperatureUnit.set(saved)
     }
 
     private fun invalidateGeneration(): Int = connectionGeneration.incrementAndGet()
