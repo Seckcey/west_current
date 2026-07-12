@@ -74,7 +74,7 @@ fun ConnectScreen(
     var port by remember { mutableStateOf("80") }
     var password by remember { mutableStateOf("") }
     var systemCode by remember { mutableStateOf(savedSystemCode) }
-    var rememberCode by remember { mutableStateOf(savedSystemCode.isNotBlank()) }
+    var rememberCode by remember { mutableStateOf(false) }
     var showManual by remember { mutableStateOf(false) }
     var showLan by remember { mutableStateOf(false) }
 
@@ -184,7 +184,7 @@ fun ConnectScreen(
                         modifier = Modifier.padding(top = 4.dp)
                     ) {
                         Checkbox(checked = rememberCode, onCheckedChange = { rememberCode = it })
-                        Text("Remember system code on this device", style = MaterialTheme.typography.bodySmall)
+                        Text("Remember system code on this device (app-private, not encrypted)", style = MaterialTheme.typography.bodySmall)
                     }
 
                     Button(

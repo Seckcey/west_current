@@ -13,6 +13,7 @@ interface PoolSystemAdapter {
     val connection: StateFlow<ConnectionStatus>
     val snapshot: StateFlow<SiteSnapshot?>
 
+    /** Coarse capability flags for UI chrome; detailed sets live on [SiteSnapshot.capabilities]. */
     val capabilities: Set<Capability>
 
     suspend fun connect(target: ConnectionTarget)

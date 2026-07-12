@@ -2,46 +2,61 @@ package com.pentaircontrol.pool.domain
 
 /**
  * Vendor-neutral domain model for WestCurrent.
- * Must not contain Pentair/ScreenLogic packet codes or protocol types.
+ *
+ * Rules (Phase 1.1):
+ * - No ScreenLogic / Pentair / Jandy packet numbers
+ * - Identifiers are opaque stable strings
+ * - Bodies are a collection (pool-only, spa-only, multi-body OK)
+ * - Light programs are adapter-declared, not global protocol enums
  */
 
-enum class HeatMode(val code: Int, val label: String) {
-    OFF(0, "Off"),
-    SOLAR(1, "Solar"),
-    SOLAR_PREFERRED(2, "Solar Preferred"),
-    HEATER(3, "Heater"),
-    DONT_CHANGE(4, "Don't Change");
-
-    companion object {
-        fun fromCode(code: Int): HeatMode =
-            entries.firstOrNull { it.code == code } ?: OFF
-    }
+/** Opaque stable body identifier (e.g. "screenlogic:body:0"). Do not parse protocol numbers from this. */
+@JvmInline
+value class BodyId(val value: String) {
+    override fun toString(): String = value
 }
 
-enum class LightCommand(val code: Int, val label: String) {
-    ALL_OFF(0, "All Off"),
-    ALL_ON(1, "All On"),
-    COLOR_SET(2, "Color Set"),
-    COLOR_SYNC(3, "Color Sync"),
-    COLOR_SWIM(4, "Color Swim"),
-    PARTY(5, "Party"),
-    ROMANCE(6, "Romance"),
-    CARIBBEAN(7, "Caribbean"),
-    AMERICAN(8, "American"),
-    SUNSET(9, "Sunset"),
-    ROYAL(10, "Royal"),
-    SAVE(11, "Save Color"),
-    RECALL(12, "Recall Color"),
-    BLUE(13, "Blue"),
-    GREEN(14, "Green"),
-    RED(15, "Red"),
-    WHITE(16, "White"),
-    MAGENTA(17, "Magenta"),
-    THUMPER(18, "Thumper"),
-    NEXT_MODE(19, "Next Mode"),
-    RESET(20, "Reset"),
-    HOLD(21, "Hold");
+/** Opaque stable circuit identifier. */
+@JvmInline
+value class CircuitId(val value: String) {
+    override fun toString(): String = value
 }
+
+/** Opaque stable light program identifier declared by an adapter. */
+@JvmInline
+value class LightProgramId(val value: String) {
+    override fun toString(): String = value
+}
+
+/** Semantic heat modes only — no vendor codes. */
+enum class HeatMode(val label: String) {
+    OFF("Off"),
+    SOLAR("Solar"),
+    SOLAR_PREFERRED("Solar Preferred"),
+    HEATER("Heater"),
+    DONT_CHANGE("Don't Change")
+}
+
+/** General light action categories (not vendor program names). */
+enum class LightActionCategory {
+    ON,
+    OFF,
+    SYNCHRONIZE,
+    SET_PROGRAM,
+    HOLD,
+    RECALL,
+    OTHER
+}
+
+/**
+ * Adapter-declared light action / program. Protocol values live only in the owning adapter.
+ */
+data class LightProgram(
+    val id: LightProgramId,
+    val displayName: String,
+    val category: LightActionCategory,
+    val adapterId: String
+)
 
 enum class BodyKind { POOL, SPA, OTHER }
 
@@ -53,9 +68,6 @@ enum class ConnectionPath {
     UNKNOWN
 }
 
-/**
- * Normalized connection lifecycle for UI and session logic.
- */
 sealed class ConnectionStatus {
     data object Disconnected : ConnectionStatus()
     data object Connecting : ConnectionStatus()
@@ -108,58 +120,82 @@ sealed class ConnectionStatus {
         }
 }
 
+/**
+ * Command lifecycle with honest unverified transport outcomes.
+ */
 enum class CommandLifecycle {
+    /** Waiting for evidence of application. */
     Pending,
+    /** Reported equipment state confirms the request. */
     Applied,
+    /** Transport accepted / session healthy, but controller exposes no proof of result. */
+    SentUnverified,
+    /** Submission failed. */
     Failed,
+    /** Expected confirmation did not arrive. */
     TimedOut
+}
+
+enum class ConfirmationEvidence {
+    REPORTED_STATE,
+    TRANSPORT_ACK,
+    REFRESH_ONLY,
+    NO_CHANNEL
 }
 
 enum class DomainCommandKind {
     SET_CIRCUIT,
     SET_HEAT_SETPOINT,
     SET_HEAT_MODE,
-    SEND_LIGHT_COMMAND
+    SEND_LIGHT_PROGRAM
 }
 
-/**
- * Desired-state intent. Confirmation uses reported equipment state, not TCP write alone.
- */
 data class DomainCommand(
     val id: String,
     val kind: DomainCommandKind,
-    val circuitId: Int? = null,
+    val circuitId: CircuitId? = null,
     val circuitOn: Boolean? = null,
-    val bodyId: Int? = null,
+    val bodyId: BodyId? = null,
     val temperature: Int? = null,
     val heatMode: HeatMode? = null,
-    val lightCommand: LightCommand? = null,
+    val lightProgramId: LightProgramId? = null,
     val elevatedHeatConfirmed: Boolean = false,
     val issuedAtMs: Long = System.currentTimeMillis()
-)
+) {
+    /** Key used for target-scoped command coordination. */
+    fun targetKey(): String = when (kind) {
+        DomainCommandKind.SET_CIRCUIT -> "circuit:${circuitId?.value}"
+        DomainCommandKind.SET_HEAT_SETPOINT,
+        DomainCommandKind.SET_HEAT_MODE -> "body:${bodyId?.value}"
+        DomainCommandKind.SEND_LIGHT_PROGRAM -> "light:${lightProgramId?.value ?: "group"}"
+    }
+}
 
 data class CommandReceipt(
     val command: DomainCommand,
     val lifecycle: CommandLifecycle,
     val message: String? = null,
+    val evidence: ConfirmationEvidence? = null,
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
 data class BodyState(
-    val bodyId: Int,
+    val id: BodyId,
     val kind: BodyKind,
     val displayName: String,
-    val currentTemp: Int,
-    val heatSetPoint: Int,
-    val coolSetPoint: Int = 0,
-    val heatMode: HeatMode,
-    val heatActive: Boolean
+    val currentTemp: Int? = null,
+    val heatSetPoint: Int? = null,
+    val coolSetPoint: Int? = null,
+    val heatMode: HeatMode? = null,
+    val heatActive: Boolean = false,
+    val supportsHeat: Boolean = true
 )
 
 data class CircuitState(
-    val id: Int,
+    val id: CircuitId,
     val displayName: String,
     val isOn: Boolean,
+    val isControllable: Boolean = true,
     val hasDelay: Boolean = false
 )
 
@@ -170,20 +206,41 @@ data class ChemistrySnapshot(
 )
 
 /**
- * Reported equipment snapshot from an adapter. Never optimistically mutated by UI intents.
+ * Active-system capabilities derived by the adapter from configuration / known support.
+ * Empty sets mean "none", not "everything".
+ */
+data class SystemCapabilities(
+    val commandKinds: Set<DomainCommandKind> = emptySet(),
+    val controllableCircuits: Set<CircuitId> = emptySet(),
+    val heatCapableBodies: Set<BodyId> = emptySet(),
+    val lightPrograms: Set<LightProgramId> = emptySet()
+) {
+    fun supports(kind: DomainCommandKind): Boolean = kind in commandKinds
+}
+
+/**
+ * Reported equipment snapshot. Bodies are a list — pool-only and spa-only are valid.
  */
 data class SiteSnapshot(
-    val pool: BodyState,
-    val spa: BodyState,
+    val bodies: List<BodyState> = emptyList(),
+    val circuits: List<CircuitState> = emptyList(),
+    val lightPrograms: List<LightProgram> = emptyList(),
     val airTemp: Int = 0,
     val freezeMode: Boolean = false,
-    val circuits: List<CircuitState> = emptyList(),
     val chemistry: ChemistrySnapshot = ChemistrySnapshot(),
     val controllerVersion: String? = null,
     val asOfMs: Long = System.currentTimeMillis(),
-    val source: ConnectionPath = ConnectionPath.UNKNOWN
+    val source: ConnectionPath = ConnectionPath.UNKNOWN,
+    val capabilities: SystemCapabilities = SystemCapabilities()
 ) {
     val activeCircuitCount: Int get() = circuits.count { it.isOn }
+
+    fun body(id: BodyId): BodyState? = bodies.find { it.id == id }
+    fun circuit(id: CircuitId): CircuitState? = circuits.find { it.id == id }
+    fun lightProgram(id: LightProgramId): LightProgram? = lightPrograms.find { it.id == id }
+
+    fun primaryPool(): BodyState? = bodies.find { it.kind == BodyKind.POOL }
+    fun primarySpa(): BodyState? = bodies.find { it.kind == BodyKind.SPA }
 }
 
 data class DiscoveredGateway(
@@ -204,7 +261,16 @@ enum class Capability {
     CIRCUIT_TOGGLE,
     HEAT_SETPOINT,
     HEAT_MODE,
-    LIGHT_SHOW,
+    LIGHT_COMMAND,
     LOCAL_DISCOVERY,
     REMOTE_ACCESS
+}
+
+/**
+ * Result of preflight / submit before or without recording equipment failure.
+ */
+sealed class CommandPreflight {
+    data class Proceed(val receipt: CommandReceipt) : CommandPreflight()
+    data class Rejected(val reason: String) : CommandPreflight()
+    data class ConfirmationRequired(val reason: String) : CommandPreflight()
 }

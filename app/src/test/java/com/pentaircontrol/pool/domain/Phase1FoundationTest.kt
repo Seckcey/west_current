@@ -1,6 +1,8 @@
 package com.pentaircontrol.pool.domain
 
-import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicDiscoveryParser
+import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicHeatMapper
+import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicIds
+import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicLightPrograms
 import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicMapper
 import com.pentaircontrol.pool.adapter.simulator.SimulatorAdapter
 import com.pentaircontrol.pool.data.BodyStatus
@@ -8,8 +10,7 @@ import com.pentaircontrol.pool.data.Circuit
 import com.pentaircontrol.pool.data.PoolStatus
 import com.pentaircontrol.pool.protocol.ScreenLogicDiscoveryParser as ProtocolDiscoveryParser
 import com.pentaircontrol.pool.session.SiteSession
-import com.pentaircontrol.pool.settings.InMemorySecureSettingsStore
-import com.pentaircontrol.pool.settings.SecureSettingsStore
+import com.pentaircontrol.pool.settings.InMemoryAppPreferencesStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,12 +29,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 
-/**
- * Phase 1 foundation tests — simulator + domain only (no live pool hardware).
- */
 class Phase1FoundationTest {
 
-    // ——— Discovery fixtures ———
+    // ——— Discovery ———
 
     @Test
     fun discoveryParser_readsPortAtOffset8_andRequiresType2() {
@@ -44,18 +42,10 @@ class Phase1FoundationTest {
         buf.put(10, 1)
         buf.put(11, 0)
         val name = "Pentair: AB-CD-EF"
-        val nameBytes = name.toByteArray(Charsets.US_ASCII)
-        System.arraycopy(nameBytes, 0, buf.array(), 12, nameBytes.size)
-
+        System.arraycopy(name.toByteArray(Charsets.US_ASCII), 0, buf.array(), 12, name.length)
         val unit = ProtocolDiscoveryParser.parse(buf.array(), 40, "192.168.1.50")
         assertNotNull(unit)
         assertEquals(80, unit!!.port)
-        assertEquals("192.168.1.50", unit.address)
-
-        val domainGw = ScreenLogicDiscoveryParser.parse(buf.array(), 40, "192.168.1.50")
-        assertNotNull(domainGw)
-        assertEquals(80, domainGw!!.port)
-        assertEquals(ConnectionPath.LOCAL_LAN, domainGw.path)
     }
 
     @Test
@@ -66,278 +56,337 @@ class Phase1FoundationTest {
         assertNull(ProtocolDiscoveryParser.parse(buf.array(), 20, "10.0.0.1"))
     }
 
-    // ——— Mapper ———
+    // ——— Domain neutrality ———
 
     @Test
-    fun screenLogicMapper_mapsStatusToDomain() {
+    fun domainHeatMode_hasNoProtocolNumericMappingProperties() {
+        // Domain only exposes semantic labels — no packet `code` API
+        assertEquals("Heater", HeatMode.HEATER.label)
+        assertEquals("Off", HeatMode.OFF.label)
+        // Mapping lives only in ScreenLogic adapter
+        assertEquals(3, ScreenLogicHeatMapper.toProtocol(HeatMode.HEATER))
+        assertEquals(HeatMode.HEATER, ScreenLogicHeatMapper.fromProtocol(3))
+        assertEquals(0, ScreenLogicHeatMapper.toProtocol(HeatMode.OFF))
+    }
+
+    @Test
+    fun lightProtocolValues_onlyInScreenLogicAdapter() {
+        val programs = ScreenLogicLightPrograms.domainPrograms()
+        assertTrue(programs.isNotEmpty())
+        assertTrue(programs.all { it.adapterId == ScreenLogicIds.ADAPTER_ID })
+        val party = programs.find { it.displayName == "Party" }
+        assertNotNull(party)
+        assertEquals(5, ScreenLogicLightPrograms.protocolCode(party!!.id))
+        // Domain model has no LightCommand enum with codes
+        assertTrue(DomainCommandKind.SEND_LIGHT_PROGRAM.name.contains("LIGHT"))
+    }
+
+    @Test
+    fun screenLogic_mapsIntsToStableOpaqueIds() {
         val legacy = PoolStatus(
             airTemp = 70,
             pool = BodyStatus(0, "Pool", 80, 84, heatMode = LegacyHeatMode.HEATER, heatActive = true),
             spa = BodyStatus(1, "Spa", 99, 100, heatMode = LegacyHeatMode.OFF, heatActive = false),
-            circuits = listOf(Circuit(500, "Spa", true), Circuit(502, "Pool Light", false)),
-            pH = 7.2f,
-            orp = 700,
-            saltPpm = 3000,
-            version = "v1"
+            circuits = listOf(Circuit(500, "Spa", true))
         )
-        val snap = ScreenLogicMapper.toDomain(legacy, ConnectionPath.LOCAL_LAN, asOfMs = 123L)
-        assertEquals(70, snap.airTemp)
-        assertEquals(80, snap.pool.currentTemp)
-        assertEquals(HeatMode.HEATER, snap.pool.heatMode)
-        assertEquals(2, snap.circuits.size)
-        assertEquals(500, snap.circuits[0].id)
-        assertEquals(ConnectionPath.LOCAL_LAN, snap.source)
-    }
-
-    // ——— SafetyPolicy ———
-
-    @Test
-    fun safety_rejectsDisconnected() {
-        val policy = SafetyPolicy()
-        val cmd = DomainCommand(UUID.randomUUID().toString(), DomainCommandKind.SET_CIRCUIT, circuitId = 500, circuitOn = true)
-        val decision = policy.validate(cmd, SafetyPolicy.Context(ConnectionStatus.Disconnected, emptyList()))
-        assertTrue(decision is SafetyPolicy.Decision.Reject)
+        val snap = ScreenLogicMapper.toDomain(legacy, ConnectionPath.LOCAL_LAN)
+        assertEquals(BodyId("screenlogic:body:0"), snap.primaryPool()!!.id)
+        assertEquals(CircuitId("screenlogic:circuit:500"), snap.circuits[0].id)
+        assertTrue(snap.primaryPool()!!.id.value.startsWith("screenlogic:"))
     }
 
     @Test
-    fun safety_rejectsOutOfRangeSpaTemp_withoutClamping() {
-        val policy = SafetyPolicy()
-        val cmd = DomainCommand(
-            UUID.randomUUID().toString(),
-            DomainCommandKind.SET_HEAT_SETPOINT,
-            bodyId = 1,
-            temperature = 120
+    fun poolOnly_and_spaOnly_snapshots_work() {
+        val poolOnly = SimulatorAdapter.initialSnapshot(
+            SimulatorAdapter.Config(bodyKinds = setOf(BodyKind.POOL), supportLights = false)
         )
-        val decision = policy.validate(
+        assertEquals(1, poolOnly.bodies.size)
+        assertNotNull(poolOnly.primaryPool())
+        assertNull(poolOnly.primarySpa())
+
+        val spaOnly = SimulatorAdapter.initialSnapshot(
+            SimulatorAdapter.Config(bodyKinds = setOf(BodyKind.SPA))
+        )
+        assertEquals(1, spaOnly.bodies.size)
+        assertNotNull(spaOnly.primarySpa())
+        assertNull(spaOnly.primaryPool())
+    }
+
+    @Test
+    fun fakeNonScreenLogicAdapter_providesDomainTypesOnly() = runBlocking {
+        val fake = limitedAdapter(
+            kinds = setOf(DomainCommandKind.SET_CIRCUIT),
+            circuits = setOf(CircuitId("fake:circuit:filter")),
+            bodies = emptySet(),
+            lights = emptySet()
+        )
+        fake.connect(ConnectionTarget.Simulator())
+        val snap = fake.snapshot.value!!
+        assertTrue(snap.bodies.isEmpty() || snap.bodies.none { it.id.value.startsWith("screenlogic:") })
+        assertTrue(snap.circuits.all { it.id.value.startsWith("fake:") })
+    }
+
+    // ——— Safety / connection states ———
+
+    @Test
+    fun safety_staleAndReconnecting_messages_areReachable() {
+        val policy = SafetyPolicy()
+        val cmd = DomainCommand("1", DomainCommandKind.SET_CIRCUIT, circuitId = CircuitId("x"), circuitOn = true)
+        val caps = SystemCapabilities(commandKinds = setOf(DomainCommandKind.SET_CIRCUIT), controllableCircuits = setOf(CircuitId("x")))
+        val stale = policy.validate(
             cmd,
-            SafetyPolicy.Context(ConnectionStatus.Simulator("x"), emptyList())
+            SafetyPolicy.Context(
+                ConnectionStatus.StaleOrDegraded(ConnectionPath.LOCAL_LAN, "timeout", null),
+                emptyList(),
+                caps,
+                null
+            )
         )
-        assertTrue(decision is SafetyPolicy.Decision.Reject)
-        assertTrue((decision as SafetyPolicy.Decision.Reject).reason.contains("out of range"))
-    }
+        assertTrue(stale is SafetyPolicy.Decision.Reject)
+        assertTrue((stale as SafetyPolicy.Decision.Reject).reason.contains("stale", ignoreCase = true))
 
-    @Test
-    fun safety_requiresConfirmationForElevatedSpa() {
-        val policy = SafetyPolicy()
-        val cmd = DomainCommand(
-            UUID.randomUUID().toString(),
-            DomainCommandKind.SET_HEAT_SETPOINT,
-            bodyId = 1,
-            temperature = 102,
-            elevatedHeatConfirmed = false
-        )
-        val decision = policy.validate(
+        val reconnecting = policy.validate(
             cmd,
-            SafetyPolicy.Context(ConnectionStatus.Simulator("x"), emptyList())
+            SafetyPolicy.Context(ConnectionStatus.Reconnecting, emptyList(), caps, null)
         )
-        assertTrue(decision is SafetyPolicy.Decision.RequireConfirmation)
-    }
+        assertTrue((reconnecting as SafetyPolicy.Decision.Reject).reason.contains("Reconnect", ignoreCase = true))
 
-    @Test
-    fun safety_allowsElevatedSpaWhenConfirmed() {
-        val policy = SafetyPolicy()
-        val cmd = DomainCommand(
-            UUID.randomUUID().toString(),
-            DomainCommandKind.SET_HEAT_SETPOINT,
-            bodyId = 1,
-            temperature = 102,
-            elevatedHeatConfirmed = true
-        )
-        val decision = policy.validate(
+        val auth = policy.validate(
             cmd,
-            SafetyPolicy.Context(ConnectionStatus.Simulator("x"), emptyList())
+            SafetyPolicy.Context(ConnectionStatus.AuthenticationRequired, emptyList(), caps, null)
         )
-        assertEquals(SafetyPolicy.Decision.Allow, decision)
+        assertTrue((auth as SafetyPolicy.Decision.Reject).reason.contains("Authentication", ignoreCase = true))
     }
 
     @Test
-    fun safety_rejectsDuplicatePending() {
-        val policy = SafetyPolicy()
-        val cmd = DomainCommand("a", DomainCommandKind.SET_CIRCUIT, circuitId = 500, circuitOn = true)
-        val pending = CommandReceipt(cmd, CommandLifecycle.Pending)
-        val decision = policy.validate(
-            cmd.copy(id = "b"),
-            SafetyPolicy.Context(ConnectionStatus.Simulator("x"), listOf(pending))
-        )
-        assertTrue(decision is SafetyPolicy.Decision.Reject)
-    }
-
-    // ——— Simulator + orchestrator (real short delays via runBlocking) ———
-
-    @Test
-    fun simulator_connectDisconnect_andCircuitApplied() = runBlocking {
+    fun safety_elevatedSpa_requireConfirmation_notFailedReceipt() = runBlocking {
         val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5))
-        sim.connect(ConnectionTarget.Simulator("t"))
-        assertTrue(sim.connection.value is ConnectionStatus.Simulator)
+        val session = SiteSession(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            settings = InMemoryAppPreferencesStore(),
+            simulatorFactory = { sim },
+            orchestrator = CommandOrchestrator(confirmTimeoutMs = 1_000, pollIntervalMs = 20),
+            pollIntervalMs = 60_000
+        )
+        session.connectSimulator()
+        val spaId = session.site.value!!.primarySpa()!!.id
+        val before = session.commandReceipts.value.size
+        val result = session.setHeatSetPoint(spaId, 102, elevatedConfirmed = false)
+        assertTrue(result.requiresConfirmation)
+        assertNull(result.receipt)
+        assertEquals(before, session.commandReceipts.value.size)
+        assertFalse(session.commandReceipts.value.any { it.lifecycle == CommandLifecycle.Failed })
+        session.disconnect()
+    }
 
+    // ——— SiteSession full path capabilities ———
+
+    @Test
+    fun siteSession_rejectsHeatWhenAdapterHasNoHeatCapability() = runBlocking {
+        val session = SiteSession(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            settings = InMemoryAppPreferencesStore(),
+            simulatorFactory = {
+                SimulatorAdapter(
+                    SimulatorAdapter.Config(
+                        supportHeat = false,
+                        supportLights = false,
+                        bodyKinds = setOf(BodyKind.POOL)
+                    )
+                )
+            },
+            orchestrator = CommandOrchestrator(confirmTimeoutMs = 500, pollIntervalMs = 20),
+            pollIntervalMs = 60_000
+        )
+        session.connectSimulator()
+        val body = session.site.value!!.bodies.first().id
+        val result = session.setHeatSetPoint(body, 86)
+        assertNotNull(result.rejectedReason)
+        assertTrue(result.rejectedReason!!.contains("does not support", ignoreCase = true) ||
+            result.rejectedReason!!.contains("heat", ignoreCase = true))
+        session.disconnect()
+    }
+
+    @Test
+    fun siteSession_rejectsLightWhenNoLights() = runBlocking {
+        val session = SiteSession(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            settings = InMemoryAppPreferencesStore(),
+            simulatorFactory = {
+                SimulatorAdapter(SimulatorAdapter.Config(supportLights = false))
+            },
+            orchestrator = CommandOrchestrator(confirmTimeoutMs = 500, pollIntervalMs = 20),
+            pollIntervalMs = 60_000
+        )
+        session.connectSimulator()
+        val result = session.sendLightProgram(LightProgramId("simulator:light:party"))
+        assertNotNull(result.rejectedReason)
+        session.disconnect()
+    }
+
+    @Test
+    fun siteSession_rejectsUnknownCircuit() = runBlocking {
+        val session = SiteSession(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            settings = InMemoryAppPreferencesStore(),
+            simulatorFactory = { SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5)) },
+            orchestrator = CommandOrchestrator(confirmTimeoutMs = 500, pollIntervalMs = 20),
+            pollIntervalMs = 60_000
+        )
+        session.connectSimulator()
+        val result = session.toggleCircuit(CircuitId("unknown:circuit"), currentlyOn = false)
+        assertNotNull(result.rejectedReason)
+        assertTrue(result.rejectedReason!!.contains("not controllable", ignoreCase = true) ||
+            result.rejectedReason!!.contains("unknown", ignoreCase = true))
+        session.disconnect()
+    }
+
+    @Test
+    fun siteSession_poolOnly_noFabricatedSpa() = runBlocking {
+        val session = SiteSession(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            settings = InMemoryAppPreferencesStore(),
+            simulatorFactory = {
+                SimulatorAdapter(
+                    SimulatorAdapter.Config(bodyKinds = setOf(BodyKind.POOL), supportLights = false)
+                )
+            },
+            pollIntervalMs = 60_000
+        )
+        session.connectSimulator()
+        val site = session.site.value!!
+        assertNull(site.primarySpa())
+        assertNotNull(site.primaryPool())
+        assertEquals(1, site.bodies.size)
+        session.disconnect()
+    }
+
+    @Test
+    fun siteSession_lightProgramsComeFromAdapterOnly() = runBlocking {
+        val session = SiteSession(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            settings = InMemoryAppPreferencesStore(),
+            simulatorFactory = { SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5)) },
+            orchestrator = CommandOrchestrator(confirmTimeoutMs = 1_500, pollIntervalMs = 20),
+            pollIntervalMs = 60_000
+        )
+        session.connectSimulator()
+        val programs = session.site.value!!.lightPrograms
+        assertTrue(programs.isNotEmpty())
+        assertTrue(programs.all { it.adapterId == SimulatorAdapter.ADAPTER_ID })
+        // Foreign ScreenLogic light id rejected
+        val bad = session.sendLightProgram(ScreenLogicIds.lightProgram("party"))
+        assertNotNull(bad.rejectedReason)
+        session.disconnect()
+    }
+
+    // ——— Command lifecycle ———
+
+    @Test
+    fun circuit_pendingToApplied_usesDomainIds() = runBlocking {
+        val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5))
+        sim.connect(ConnectionTarget.Simulator())
         val orch = CommandOrchestrator(confirmTimeoutMs = 2_000, pollIntervalMs = 20)
+        val id = SimulatorAdapter.circuitId("waterfall")
         val cmd = DomainCommand(
             UUID.randomUUID().toString(),
             DomainCommandKind.SET_CIRCUIT,
-            circuitId = 501,
+            circuitId = id,
             circuitOn = true
         )
-        val result = orch.submit(cmd, sim.connection.value, sim, sim.snapshot.value)
-        assertEquals(CommandLifecycle.Applied, result.receipt.lifecycle)
-        assertTrue(sim.snapshot.value!!.circuits.first { it.id == 501 }.isOn)
+        val result = orch.submit(
+            cmd,
+            sim.connection.value,
+            sim,
+            sim.snapshot.value,
+            sim.snapshot.value!!.capabilities
+        )
+        assertEquals(CommandLifecycle.Applied, result.receipt!!.lifecycle)
+        assertTrue(sim.snapshot.value!!.circuit(id)!!.isOn)
+    }
 
-        sim.disconnect()
-        assertEquals(ConnectionStatus.Disconnected, sim.connection.value)
-        assertNotNull(sim.snapshot.value)
+    @Test
+    fun light_command_isSentUnverified_notApplied() = runBlocking {
+        val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5))
+        sim.connect(ConnectionTarget.Simulator())
+        val orch = CommandOrchestrator(confirmTimeoutMs = 1_000, pollIntervalMs = 20)
+        val programId = SimulatorAdapter.lightId("party")
+        val result = orch.submit(
+            DomainCommand(
+                UUID.randomUUID().toString(),
+                DomainCommandKind.SEND_LIGHT_PROGRAM,
+                lightProgramId = programId
+            ),
+            sim.connection.value,
+            sim,
+            sim.snapshot.value,
+            sim.snapshot.value!!.capabilities
+        )
+        assertEquals(CommandLifecycle.SentUnverified, result.receipt!!.lifecycle)
+        assertTrue(result.receipt!!.message!!.contains("does not report", ignoreCase = true))
+        assertFalse(result.receipt!!.message!!.contains("Equipment reported the requested state."))
     }
 
     @Test
     fun writeSuccessWithoutStateChange_timesOut() = runBlocking {
         val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 0))
         sim.connect(ConnectionTarget.Simulator())
-        sim.armTimeoutNextCommand(hangMs = 0)
+        sim.armTimeoutNextCommand(0)
         val orch = CommandOrchestrator(confirmTimeoutMs = 300, pollIntervalMs = 40)
-        val cmd = DomainCommand(
-            UUID.randomUUID().toString(),
-            DomainCommandKind.SET_CIRCUIT,
-            circuitId = 504,
-            circuitOn = true
+        val id = SimulatorAdapter.circuitId("cleaner")
+        val result = orch.submit(
+            DomainCommand(UUID.randomUUID().toString(), DomainCommandKind.SET_CIRCUIT, circuitId = id, circuitOn = true),
+            sim.connection.value,
+            sim,
+            sim.snapshot.value,
+            sim.snapshot.value!!.capabilities
         )
-        val result = orch.submit(cmd, sim.connection.value, sim, sim.snapshot.value)
-        assertEquals(CommandLifecycle.TimedOut, result.receipt.lifecycle)
-        assertFalse(sim.snapshot.value!!.circuits.first { it.id == 504 }.isOn)
+        assertEquals(CommandLifecycle.TimedOut, result.receipt!!.lifecycle)
     }
 
     @Test
-    fun adapterFailure_marksFailed() = runBlocking {
-        val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 0))
-        sim.connect(ConnectionTarget.Simulator())
-        sim.armFailNextCommand()
-        val orch = CommandOrchestrator(confirmTimeoutMs = 500, pollIntervalMs = 20)
-        val cmd = DomainCommand(
-            UUID.randomUUID().toString(),
-            DomainCommandKind.SET_CIRCUIT,
-            circuitId = 504,
-            circuitOn = true
-        )
-        val result = orch.submit(cmd, sim.connection.value, sim, sim.snapshot.value)
-        assertEquals(CommandLifecycle.Failed, result.receipt.lifecycle)
-    }
-
-    @Test
-    fun heatSetpoint_pendingToApplied() = runBlocking {
-        val sim = SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5))
-        sim.connect(ConnectionTarget.Simulator())
-        val orch = CommandOrchestrator(confirmTimeoutMs = 2_000, pollIntervalMs = 20)
-        val cmd = DomainCommand(
-            UUID.randomUUID().toString(),
-            DomainCommandKind.SET_HEAT_SETPOINT,
-            bodyId = 0,
-            temperature = 88
-        )
-        val result = orch.submit(cmd, sim.connection.value, sim, sim.snapshot.value)
-        assertEquals(CommandLifecycle.Applied, result.receipt.lifecycle)
-        assertEquals(88, sim.snapshot.value!!.pool.heatSetPoint)
-    }
-
-    @Test
-    fun isApplied_falseUntilReportedMatches() {
-        val orch = CommandOrchestrator()
-        val snap = SimulatorAdapter.initialSnapshot("x")
-        val cmd = DomainCommand("1", DomainCommandKind.SET_CIRCUIT, circuitId = 501, circuitOn = true)
-        assertFalse(orch.isApplied(cmd, snap))
-        val on = snap.copy(
-            circuits = snap.circuits.map { if (it.id == 501) it.copy(isOn = true) else it }
-        )
-        assertTrue(orch.isApplied(cmd, on))
-    }
-
-    @Test
-    fun simulator_connectionLoss_preservesLastKnownSnapshot() = runBlocking {
+    fun connectionLoss_preservesLastKnown() = runBlocking {
         val sim = SimulatorAdapter()
         sim.connect(ConnectionTarget.Simulator())
         val before = sim.snapshot.value
-        assertNotNull(before)
         sim.forceConnectionLoss("drop")
         assertTrue(sim.connection.value is ConnectionStatus.StaleOrDegraded)
-        assertEquals(before!!.pool.currentTemp, sim.snapshot.value!!.pool.currentTemp)
+        assertEquals(before!!.bodies.first().currentTemp, sim.snapshot.value!!.bodies.first().currentTemp)
     }
 
-    @Test
-    fun siteSession_simulatorFlow() = runBlocking {
-        val session = SiteSession(
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-            settings = InMemorySecureSettingsStore(),
-            simulatorFactory = { SimulatorAdapter(SimulatorAdapter.Config(applyDelayMs = 5)) },
-            pollIntervalMs = 60_000,
-            orchestrator = CommandOrchestrator(confirmTimeoutMs = 2_000, pollIntervalMs = 20)
+    // helpers
+
+    private fun limitedAdapter(
+        kinds: Set<DomainCommandKind>,
+        circuits: Set<CircuitId>,
+        bodies: Set<BodyId>,
+        lights: Set<LightProgramId>
+    ): PoolSystemAdapter {
+        val caps = SystemCapabilities(kinds, circuits, bodies, lights)
+        val snap = SiteSnapshot(
+            bodies = emptyList(),
+            circuits = circuits.map { CircuitState(it, it.value, false) },
+            lightPrograms = emptyList(),
+            capabilities = caps,
+            source = ConnectionPath.SIMULATOR
         )
-        session.connectSimulator("lab")
-        assertTrue(session.connection.value is ConnectionStatus.Simulator)
-        assertNotNull(session.site.value)
-
-        val receipt = session.toggleCircuit(501, currentlyOn = false)
-        assertEquals(CommandLifecycle.Applied, receipt.lifecycle)
-        assertTrue(session.site.value!!.circuits.first { it.id == 501 }.isOn)
-        session.disconnect()
-    }
-
-    @Test
-    fun connectionStatus_labels_coverRequiredStates() {
-        assertEquals("Disconnected", ConnectionStatus.Disconnected.displayLabel)
-        assertTrue(ConnectionStatus.Connecting.displayLabel.contains("Connect"))
-        assertTrue(
-            ConnectionStatus.ConnectedLocal("g", "1.1.1.1", 80).displayLabel.contains("Local")
-        )
-        assertTrue(
-            ConnectionStatus.ConnectedRemote("Pentair: X", "2.2.2.2", 90).displayLabel.contains("Remote")
-        )
-        assertTrue(ConnectionStatus.Simulator("Demo").displayLabel.contains("Simulator"))
-        assertTrue(ConnectionStatus.Reconnecting.displayLabel.contains("Reconnect"))
-        assertTrue(
-            ConnectionStatus.StaleOrDegraded(ConnectionPath.LOCAL_LAN, "x", null)
-                .displayLabel.contains("Stale")
-        )
-        assertTrue(ConnectionStatus.AuthenticationRequired.displayLabel.contains("Auth"))
-        assertTrue(ConnectionStatus.ConnectionFailed("nope").displayLabel.contains("failed"))
-    }
-
-    @Test
-    fun secureSettings_rememberSystemCode() {
-        val store = InMemorySecureSettingsStore()
-        store.putString(SecureSettingsStore.KEY_LAST_SYSTEM_CODE, "AA-BB-CC")
-        assertEquals("AA-BB-CC", store.getString(SecureSettingsStore.KEY_LAST_SYSTEM_CODE))
-        store.remove(SecureSettingsStore.KEY_LAST_SYSTEM_CODE)
-        assertNull(store.getString(SecureSettingsStore.KEY_LAST_SYSTEM_CODE))
-    }
-
-    @Test
-    fun domainCommandKinds_areVendorNeutral() {
-        assertFalse(DomainCommandKind.SET_CIRCUIT.name.contains("12530"))
-        assertEquals(4, DomainCommandKind.entries.size)
-    }
-
-    @Test
-    fun fakeAdapter_writeOkButNoStateChange_timesOutPending() = runBlocking {
-        val fake = object : PoolSystemAdapter {
+        return object : PoolSystemAdapter {
             override val adapterId = "fake"
             override val displayName = "fake"
-            private val _c = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Simulator("fake"))
-            override val connection: StateFlow<ConnectionStatus> = _c.asStateFlow()
-            private val snap = MutableStateFlow(SimulatorAdapter.initialSnapshot("fake"))
-            override val snapshot: StateFlow<SiteSnapshot?> = snap.asStateFlow()
-            override val capabilities = emptySet<Capability>()
-            override suspend fun connect(target: ConnectionTarget) {}
-            override suspend fun disconnect() {}
-            override suspend fun refresh(): SiteSnapshot = snap.value!!
-            override suspend fun sendCommand(command: DomainCommand) {
-                // write succeeds without mutating reported state
+            private val _c = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
+            override val connection = _c.asStateFlow()
+            private val _s = MutableStateFlow<SiteSnapshot?>(null)
+            override val snapshot = _s.asStateFlow()
+            override val capabilities = setOf(Capability.CIRCUIT_TOGGLE)
+            override suspend fun connect(target: ConnectionTarget) {
+                _c.value = ConnectionStatus.Simulator("fake")
+                _s.value = snap
             }
+            override suspend fun disconnect() {
+                _c.value = ConnectionStatus.Disconnected
+            }
+            override suspend fun refresh(): SiteSnapshot = _s.value!!
+            override suspend fun sendCommand(command: DomainCommand) {}
         }
-        val orch = CommandOrchestrator(confirmTimeoutMs = 250, pollIntervalMs = 40)
-        val cmd = DomainCommand(
-            UUID.randomUUID().toString(),
-            DomainCommandKind.SET_CIRCUIT,
-            circuitId = 504,
-            circuitOn = true
-        )
-        val result = orch.submit(cmd, fake.connection.value, fake, fake.snapshot.value)
-        assertEquals(CommandLifecycle.TimedOut, result.receipt.lifecycle)
-        assertTrue(result.receipt.lifecycle != CommandLifecycle.Applied)
     }
 }

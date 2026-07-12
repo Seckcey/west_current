@@ -1,6 +1,7 @@
 package com.pentaircontrol.pool.adapter.screenlogic
 
 import com.pentaircontrol.pool.domain.Capability
+import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.ConnectionTarget
 import com.pentaircontrol.pool.domain.DiscoveredGateway
@@ -8,7 +9,6 @@ import com.pentaircontrol.pool.domain.DomainCommand
 import com.pentaircontrol.pool.domain.DomainCommandKind
 import com.pentaircontrol.pool.domain.PoolSystemAdapter
 import com.pentaircontrol.pool.domain.SiteSnapshot
-import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.protocol.Discovery
 import com.pentaircontrol.pool.protocol.RemoteLogin
 import com.pentaircontrol.pool.protocol.ScreenLogicClient
@@ -21,10 +21,10 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * Wraps existing ScreenLogic protocol client behind the vendor-neutral adapter boundary.
- * Protocol packet codes stay inside the protocol package.
+ * All protocol integers and packet codes stay inside this adapter + protocol package.
  */
 class ScreenLogicAdapter : PoolSystemAdapter {
-    override val adapterId: String = "pentair.screenlogic"
+    override val adapterId: String = ScreenLogicIds.ADAPTER_ID
     override val displayName: String = "Pentair ScreenLogic"
 
     private val mutex = Mutex()
@@ -45,7 +45,7 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         Capability.CIRCUIT_TOGGLE,
         Capability.HEAT_SETPOINT,
         Capability.HEAT_MODE,
-        Capability.LIGHT_SHOW,
+        Capability.LIGHT_COMMAND,
         Capability.LOCAL_DISCOVERY,
         Capability.REMOTE_ACCESS
     )
@@ -123,7 +123,6 @@ class ScreenLogicAdapter : PoolSystemAdapter {
     override suspend fun disconnect() = mutex.withLock {
         disconnectInternal()
         _connection.value = ConnectionStatus.Disconnected
-        // Preserve last snapshot for stale/read-only UI if session layer wants it
     }
 
     override suspend fun refresh(): SiteSnapshot = mutex.withLock {
@@ -131,7 +130,6 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         try {
             val snap = pullStatus(c)
             _snapshot.value = snap
-            // Restore live connection presentation if we were stale
             _connection.value = when (activePath) {
                 ConnectionPath.LOCAL_LAN -> ConnectionStatus.ConnectedLocal(
                     activeLabel, activeAddress, activePort
@@ -157,23 +155,27 @@ class ScreenLogicAdapter : PoolSystemAdapter {
             val c = client ?: throw IllegalStateException("Not connected")
             when (command.kind) {
                 DomainCommandKind.SET_CIRCUIT -> {
-                    val id = command.circuitId ?: error("circuitId required")
+                    val wireId = command.circuitId?.let { ScreenLogicIds.protocolCircuitId(it) }
+                        ?: error("Invalid circuit id for ScreenLogic")
                     val on = command.circuitOn ?: error("circuitOn required")
-                    c.setCircuitState(id, on)
+                    c.setCircuitState(wireId, on)
                 }
                 DomainCommandKind.SET_HEAT_SETPOINT -> {
-                    val body = command.bodyId ?: error("bodyId required")
+                    val body = command.bodyId?.let { ScreenLogicIds.protocolBodyIndex(it) }
+                        ?: error("Invalid body id for ScreenLogic")
                     val temp = command.temperature ?: error("temperature required")
                     c.setHeatSetPoint(body, temp)
                 }
                 DomainCommandKind.SET_HEAT_MODE -> {
-                    val body = command.bodyId ?: error("bodyId required")
+                    val body = command.bodyId?.let { ScreenLogicIds.protocolBodyIndex(it) }
+                        ?: error("Invalid body id for ScreenLogic")
                     val mode = command.heatMode ?: error("heatMode required")
-                    c.setHeatMode(body, mode.code)
+                    c.setHeatMode(body, ScreenLogicHeatMapper.toProtocol(mode))
                 }
-                DomainCommandKind.SEND_LIGHT_COMMAND -> {
-                    val light = command.lightCommand ?: error("lightCommand required")
-                    c.sendLightCommand(light.code)
+                DomainCommandKind.SEND_LIGHT_PROGRAM -> {
+                    val code = command.lightProgramId?.let { ScreenLogicLightPrograms.protocolCode(it) }
+                        ?: error("Unknown ScreenLogic light program")
+                    c.sendLightCommand(code)
                 }
             }
             Unit

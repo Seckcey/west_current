@@ -36,12 +36,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.pentaircontrol.pool.domain.BodyId
 import com.pentaircontrol.pool.domain.CommandLifecycle
 import com.pentaircontrol.pool.domain.CommandReceipt
+import com.pentaircontrol.pool.domain.CircuitId
 import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.HeatMode
-import com.pentaircontrol.pool.domain.LightCommand
+import com.pentaircontrol.pool.domain.LightProgramId
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.session.SiteSession
 import com.pentaircontrol.pool.ui.screens.CircuitsScreen
@@ -79,10 +81,10 @@ fun PoolApp(
     onRemoteConnect: (systemCode: String, password: String, remember: Boolean) -> Unit,
     onSimulator: () -> Unit,
     onDisconnect: () -> Unit,
-    onToggleCircuit: (Int, Boolean) -> Unit,
-    onSetPoint: (Int, Int) -> Unit,
-    onHeatMode: (Int, HeatMode) -> Unit,
-    onLight: (LightCommand) -> Unit,
+    onToggleCircuit: (CircuitId, Boolean) -> Unit,
+    onSetPoint: (BodyId, Int) -> Unit,
+    onHeatMode: (BodyId, HeatMode) -> Unit,
+    onLightProgram: (LightProgramId) -> Unit,
     onConfirmElevatedHeat: () -> Unit,
     onCancelElevatedHeat: () -> Unit,
     onClearStatusMessage: () -> Unit
@@ -123,8 +125,6 @@ fun PoolApp(
                         Text(
                             when (connection) {
                                 is ConnectionStatus.Simulator -> "WestCurrent · SIMULATOR"
-                                is ConnectionStatus.ConnectedRemote -> "WestCurrent"
-                                is ConnectionStatus.ConnectedLocal -> "WestCurrent"
                                 is ConnectionStatus.StaleOrDegraded -> "WestCurrent · STALE"
                                 is ConnectionStatus.Reconnecting -> "WestCurrent · Reconnecting"
                                 else -> "WestCurrent"
@@ -188,7 +188,7 @@ fun PoolApp(
             }
         }
     ) { padding ->
-        androidx.compose.foundation.layout.Box(Modifier.padding(padding)) {
+        androidx.compose.foundation.layout.Box(modifier = Modifier.padding(padding)) {
             Column {
                 if (connection is ConnectionStatus.Simulator) {
                     Text(
@@ -239,8 +239,10 @@ fun PoolApp(
                             onHeatMode = onHeatMode
                         )
                         3 -> LightsScreen(
-                            controlsEnabled = connection.isLiveConnected,
-                            onCommand = onLight
+                            programs = snapshot.lightPrograms,
+                            controlsEnabled = connection.isLiveConnected &&
+                                snapshot.capabilities.lightPrograms.isNotEmpty(),
+                            onProgram = onLightProgram
                         )
                     }
                 }

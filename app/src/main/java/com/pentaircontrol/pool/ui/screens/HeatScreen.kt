@@ -29,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pentaircontrol.pool.domain.BodyId
 import com.pentaircontrol.pool.domain.BodyState
 import com.pentaircontrol.pool.domain.HeatMode
 import com.pentaircontrol.pool.domain.SiteSnapshot
@@ -42,9 +43,11 @@ import com.pentaircontrol.pool.ui.theme.PoolWarm
 fun HeatScreen(
     site: SiteSnapshot,
     controlsEnabled: Boolean,
-    onSetPoint: (bodyId: Int, temp: Int) -> Unit,
-    onHeatMode: (bodyId: Int, mode: HeatMode) -> Unit
+    onSetPoint: (BodyId, Int) -> Unit,
+    onHeatMode: (BodyId, HeatMode) -> Unit
 ) {
+    val heatBodies = site.bodies.filter { it.supportsHeat }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -59,20 +62,24 @@ fun HeatScreen(
                 style = MaterialTheme.typography.bodyMedium
             )
         }
-        BodyHeatCard(
-            body = site.pool,
-            accent = PoolAccent,
-            enabled = controlsEnabled,
-            onSetPoint = { onSetPoint(0, it) },
-            onHeatMode = { onHeatMode(0, it) }
-        )
-        BodyHeatCard(
-            body = site.spa,
-            accent = PoolWarm,
-            enabled = controlsEnabled,
-            onSetPoint = { onSetPoint(1, it) },
-            onHeatMode = { onHeatMode(1, it) }
-        )
+        if (heatBodies.isEmpty()) {
+            Text(
+                "No heat-capable bodies on this system.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            heatBodies.forEach { body ->
+                BodyHeatCard(
+                    body = body,
+                    accent = if (body.kind.name == "SPA") PoolWarm else PoolAccent,
+                    enabled = controlsEnabled &&
+                        body.id in site.capabilities.heatCapableBodies,
+                    onSetPoint = { onSetPoint(body.id, it) },
+                    onHeatMode = { onHeatMode(body.id, it) }
+                )
+            }
+        }
         Spacer(Modifier.height(24.dp))
     }
 }
@@ -85,12 +92,13 @@ private fun BodyHeatCard(
     onSetPoint: (Int) -> Unit,
     onHeatMode: (HeatMode) -> Unit
 ) {
+    val setPoint = body.heatSetPoint ?: 80
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = PoolCard)
     ) {
-        Column(Modifier.padding(18.dp)) {
+        Column(modifier = Modifier.padding(18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     body.displayName,
@@ -105,7 +113,7 @@ private fun BodyHeatCard(
             }
 
             Text(
-                "Current ${body.currentTemp}° · reported setpoint ${body.heatSetPoint}°",
+                "Current ${body.currentTemp?.let { "$it°" } ?: "—"} · reported setpoint ${setPoint}°",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
@@ -117,21 +125,21 @@ private fun BodyHeatCard(
                 modifier = Modifier.padding(vertical = 8.dp)
             ) {
                 IconButton(
-                    onClick = { onSetPoint(body.heatSetPoint - 1) },
+                    onClick = { onSetPoint(setPoint - 1) },
                     enabled = enabled,
                     colors = IconButtonDefaults.iconButtonColors(containerColor = PoolDeep)
                 ) {
                     Icon(Icons.Default.Remove, contentDescription = "Decrease")
                 }
                 Text(
-                    "${body.heatSetPoint}°",
+                    "$setPoint°",
                     fontSize = 36.sp,
                     fontWeight = FontWeight.Bold,
                     color = accent,
                     modifier = Modifier.padding(horizontal = 20.dp)
                 )
                 IconButton(
-                    onClick = { onSetPoint(body.heatSetPoint + 1) },
+                    onClick = { onSetPoint(setPoint + 1) },
                     enabled = enabled,
                     colors = IconButtonDefaults.iconButtonColors(containerColor = PoolDeep)
                 ) {

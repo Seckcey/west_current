@@ -49,7 +49,7 @@ class MainActivity : ComponentActivity() {
                         onToggleCircuit = vm::toggleCircuit,
                         onSetPoint = vm::setHeatSetPoint,
                         onHeatMode = vm::setHeatMode,
-                        onLight = vm::sendLightCommand,
+                        onLightProgram = vm::sendLightProgram,
                         onConfirmElevatedHeat = vm::confirmElevatedHeat,
                         onCancelElevatedHeat = vm::cancelElevatedHeat,
                         onClearStatusMessage = vm::clearStatusMessage

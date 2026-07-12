@@ -2,19 +2,22 @@ package com.pentaircontrol.pool.session
 
 import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicAdapter
 import com.pentaircontrol.pool.adapter.simulator.SimulatorAdapter
+import com.pentaircontrol.pool.domain.BodyId
 import com.pentaircontrol.pool.domain.CommandOrchestrator
 import com.pentaircontrol.pool.domain.CommandReceipt
 import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.ConnectionTarget
+import com.pentaircontrol.pool.domain.CircuitId
 import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.DomainCommand
 import com.pentaircontrol.pool.domain.DomainCommandKind
 import com.pentaircontrol.pool.domain.HeatMode
-import com.pentaircontrol.pool.domain.LightCommand
+import com.pentaircontrol.pool.domain.LightProgramId
 import com.pentaircontrol.pool.domain.PoolSystemAdapter
 import com.pentaircontrol.pool.domain.SiteSnapshot
-import com.pentaircontrol.pool.settings.SecureSettingsStore
+import com.pentaircontrol.pool.domain.SystemCapabilities
+import com.pentaircontrol.pool.settings.AppPreferencesStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,13 +36,12 @@ import java.util.UUID
  */
 class SiteSession(
     private val scope: CoroutineScope,
-    private val settings: SecureSettingsStore,
+    private val settings: AppPreferencesStore,
     private val screenLogicFactory: () -> PoolSystemAdapter = { ScreenLogicAdapter() },
     private val simulatorFactory: () -> SimulatorAdapter = { SimulatorAdapter() },
     private val orchestrator: CommandOrchestrator = CommandOrchestrator(),
     private val pollIntervalMs: Long = 5_000L
 ) {
-    // Note: orchestrator is injectable for tests (named param above).
     private val mutex = Mutex()
     private var adapter: PoolSystemAdapter? = null
     private var pollJob: Job? = null
@@ -60,27 +62,30 @@ class SiteSession(
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    private val _lastReject = MutableStateFlow<String?>(null)
+    val lastReject: StateFlow<String?> = _lastReject.asStateFlow()
+
     private val _pendingConfirmation = MutableStateFlow<PendingHeatConfirmation?>(null)
     val pendingConfirmation: StateFlow<PendingHeatConfirmation?> = _pendingConfirmation.asStateFlow()
 
     data class PendingHeatConfirmation(
-        val bodyId: Int,
+        val bodyId: BodyId,
         val temperature: Int,
         val reason: String
     )
 
     fun lastSavedSystemCode(): String? =
-        if (settings.getString(SecureSettingsStore.KEY_REMEMBER_SYSTEM_CODE) == "1") {
-            settings.getString(SecureSettingsStore.KEY_LAST_SYSTEM_CODE)
+        if (settings.getString(AppPreferencesStore.KEY_REMEMBER_SYSTEM_CODE) == "1") {
+            settings.getString(AppPreferencesStore.KEY_LAST_SYSTEM_CODE)
         } else null
 
     fun rememberSystemCode(code: String, remember: Boolean) {
         if (remember) {
-            settings.putString(SecureSettingsStore.KEY_REMEMBER_SYSTEM_CODE, "1")
-            settings.putString(SecureSettingsStore.KEY_LAST_SYSTEM_CODE, code.trim())
+            settings.putString(AppPreferencesStore.KEY_REMEMBER_SYSTEM_CODE, "1")
+            settings.putString(AppPreferencesStore.KEY_LAST_SYSTEM_CODE, code.trim())
         } else {
-            settings.putString(SecureSettingsStore.KEY_REMEMBER_SYSTEM_CODE, "0")
-            settings.remove(SecureSettingsStore.KEY_LAST_SYSTEM_CODE)
+            settings.putString(AppPreferencesStore.KEY_REMEMBER_SYSTEM_CODE, "0")
+            settings.remove(AppPreferencesStore.KEY_LAST_SYSTEM_CODE)
         }
     }
 
@@ -130,6 +135,11 @@ class SiteSession(
         connect(ConnectionTarget.Simulator(profileName), simulatorFactory())
     }
 
+    /** Test hook: inject a pre-built adapter after connect semantics. */
+    suspend fun connectWithAdapter(target: ConnectionTarget, newAdapter: PoolSystemAdapter) {
+        connect(target, newAdapter)
+    }
+
     private suspend fun connect(target: ConnectionTarget, newAdapter: PoolSystemAdapter) {
         mutex.withLock {
             stopPollingLocked()
@@ -140,6 +150,7 @@ class SiteSession(
             adapter = null
             orchestrator.clear()
             _lastError.value = null
+            _lastReject.value = null
             _connection.value = ConnectionStatus.Connecting
             try {
                 newAdapter.connect(target)
@@ -164,7 +175,6 @@ class SiteSession(
                     )
                 }
                 _lastError.value = e.message
-                // Do not clear _site — preserve last known from previous session if any
             }
         }
     }
@@ -179,7 +189,6 @@ class SiteSession(
             adapter = null
             orchestrator.clear()
             _connection.value = ConnectionStatus.Disconnected
-            // Preserve _site as last known (cached presentation optional for UI)
         }
     }
 
@@ -190,7 +199,6 @@ class SiteSession(
             _site.value = snap
             _connection.value = a.connection.value
         } catch (e: Exception) {
-            // Preserve last known site
             _connection.value = ConnectionStatus.StaleOrDegraded(
                 lastPath = lastLivePath,
                 reason = e.message ?: "Refresh failed",
@@ -200,7 +208,7 @@ class SiteSession(
         }
     }
 
-    suspend fun toggleCircuit(circuitId: Int, currentlyOn: Boolean): CommandReceipt {
+    suspend fun toggleCircuit(circuitId: CircuitId, currentlyOn: Boolean): CommandOrchestrator.SubmitResult {
         return submit(
             DomainCommand(
                 id = UUID.randomUUID().toString(),
@@ -208,11 +216,11 @@ class SiteSession(
                 circuitId = circuitId,
                 circuitOn = !currentlyOn
             )
-        ).receipt
+        )
     }
 
     suspend fun setHeatSetPoint(
-        bodyId: Int,
+        bodyId: BodyId,
         temperature: Int,
         elevatedConfirmed: Boolean = false
     ): CommandOrchestrator.SubmitResult {
@@ -241,7 +249,7 @@ class SiteSession(
         _pendingConfirmation.value = null
     }
 
-    suspend fun setHeatMode(bodyId: Int, mode: HeatMode): CommandReceipt {
+    suspend fun setHeatMode(bodyId: BodyId, mode: HeatMode): CommandOrchestrator.SubmitResult {
         return submit(
             DomainCommand(
                 id = UUID.randomUUID().toString(),
@@ -249,17 +257,22 @@ class SiteSession(
                 bodyId = bodyId,
                 heatMode = mode
             )
-        ).receipt
+        )
     }
 
-    suspend fun sendLight(command: LightCommand): CommandReceipt {
+    suspend fun sendLightProgram(programId: LightProgramId): CommandOrchestrator.SubmitResult {
         return submit(
             DomainCommand(
                 id = UUID.randomUUID().toString(),
-                kind = DomainCommandKind.SEND_LIGHT_COMMAND,
-                lightCommand = command
+                kind = DomainCommandKind.SEND_LIGHT_PROGRAM,
+                lightProgramId = programId
             )
-        ).receipt
+        )
+    }
+
+    private fun activeCapabilities(): SystemCapabilities {
+        return _site.value?.capabilities
+            ?: SystemCapabilities()
     }
 
     private suspend fun submit(command: DomainCommand): CommandOrchestrator.SubmitResult {
@@ -268,9 +281,12 @@ class SiteSession(
             commandInput = command,
             connection = _connection.value,
             adapter = a,
-            currentSnapshot = _site.value
+            currentSnapshot = _site.value,
+            capabilities = activeCapabilities()
         )
-        // Pull latest reported state after orchestration if adapter still live
+        if (result.rejectedReason != null) {
+            _lastReject.value = result.rejectedReason
+        }
         if (a != null && _connection.value.isLiveConnected) {
             try {
                 _site.value = a.snapshot.value ?: a.refresh()

@@ -4,18 +4,15 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
- * Android-backed settings store.
+ * Android app-private SharedPreferences store.
  *
- * Phase 1 uses private SharedPreferences for last system code.
- * EncryptedSharedPreferences can replace this implementation later without
- * changing call sites (same [SecureSettingsStore] interface).
- *
- * Note: values are app-private; not world-readable. Not a password vault.
+ * **Not encrypted.** MODE_PRIVATE only prevents other apps from reading the file;
+ * it does not encrypt contents at rest.
  */
-class AndroidSecureSettingsStore(context: Context) : SecureSettingsStore {
+class AndroidAppPreferencesStore(context: Context) : AppPreferencesStore {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(
-            "westcurrent_secure_prefs",
+            "westcurrent_app_prefs",
             Context.MODE_PRIVATE
         )
 
@@ -31,3 +28,6 @@ class AndroidSecureSettingsStore(context: Context) : SecureSettingsStore {
         prefs.edit().remove(key).apply()
     }
 }
+
+/** @deprecated Use [AndroidAppPreferencesStore]. */
+typealias AndroidSecureSettingsStore = AndroidAppPreferencesStore

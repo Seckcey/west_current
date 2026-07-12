@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pentaircontrol.pool.domain.BodyKind
 import com.pentaircontrol.pool.domain.BodyState
 import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.SiteSnapshot
@@ -61,7 +62,7 @@ fun DashboardScreen(site: SiteSnapshot, connection: ConnectionStatus) {
             colors = CardDefaults.cardColors(containerColor = PoolCard),
             shape = RoundedCornerShape(12.dp)
         ) {
-            Column(Modifier.padding(12.dp)) {
+            Column(modifier = Modifier.padding(12.dp)) {
                 Text(
                     "Connection: ${connection.displayLabel}",
                     fontWeight = FontWeight.SemiBold,
@@ -75,12 +76,26 @@ fun DashboardScreen(site: SiteSnapshot, connection: ConnectionStatus) {
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            BodyCard(site.pool, Icons.Default.Waves, PoolAccent, Modifier.weight(1f))
-            BodyCard(site.spa, Icons.Default.HotTub, PoolWarm, Modifier.weight(1f))
+        if (site.bodies.isEmpty()) {
+            Text(
+                "No water bodies reported for this system.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                site.bodies.take(2).forEach { body ->
+                    val icon = when (body.kind) {
+                        BodyKind.SPA -> Icons.Default.HotTub
+                        else -> Icons.Default.Waves
+                    }
+                    val accent = if (body.kind == BodyKind.SPA) PoolWarm else PoolAccent
+                    BodyCard(body, icon, accent, Modifier.weight(1f))
+                }
+            }
         }
 
         Row(
@@ -195,13 +210,15 @@ private fun BodyCard(
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
-                    "${body.currentTemp}°",
+                    body.currentTemp?.let { "$it°" } ?: "—",
                     fontSize = 40.sp,
                     fontWeight = FontWeight.Bold,
                     color = accent
                 )
+                val set = body.heatSetPoint?.let { "Set $it°" } ?: "No setpoint"
+                val mode = body.heatMode?.label ?: "No heat"
                 Text(
-                    "Set ${body.heatSetPoint}° · ${body.heatMode.label}",
+                    "$set · $mode",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -222,7 +239,7 @@ private fun StatChip(icon: ImageVector, label: String, value: String, modifier: 
     ) {
         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, contentDescription = null, tint = PoolAccent)
-            Column(Modifier.padding(start = 12.dp)) {
+            Column(modifier = Modifier.padding(start = 12.dp)) {
                 Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(value, fontWeight = FontWeight.Bold, fontSize = 20.sp)
             }
@@ -237,7 +254,7 @@ private fun ChemCard(label: String, value: String, icon: ImageVector, modifier: 
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = PoolDeep.copy(alpha = 0.5f))
     ) {
-        Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(modifier = Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(icon, contentDescription = null, tint = PoolAqua, modifier = Modifier.size(18.dp))
             Text(value, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
             Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

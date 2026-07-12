@@ -7,11 +7,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Tracks desired commands through Pending → Applied / Failed / TimedOut.
- * Success requires reported-state confirmation whenever technically possible.
- * TCP/write acceptance alone leaves the command Pending until evidence matches.
+ * Tracks desired commands through lifecycle states.
+ *
+ * Concurrency: a global short lock protects receipt bookkeeping; **target-scoped** mutexes
+ * serialize conflicting commands to the same equipment target without blocking unrelated targets
+ * for the full confirmation window.
  */
 class CommandOrchestrator(
     private val safetyPolicy: SafetyPolicy = SafetyPolicy(),
@@ -19,57 +22,52 @@ class CommandOrchestrator(
     private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
-    private val mutex = Mutex()
+    private val bookkeeping = Mutex()
+    private val targetLocks = ConcurrentHashMap<String, Mutex>()
     private val _receipts = MutableStateFlow<List<CommandReceipt>>(emptyList())
     val receipts: StateFlow<List<CommandReceipt>> = _receipts.asStateFlow()
 
     data class SubmitResult(
-        val receipt: CommandReceipt,
+        val receipt: CommandReceipt? = null,
         val requiresConfirmation: Boolean = false,
-        val confirmationReason: String? = null
-    )
+        val confirmationReason: String? = null,
+        val rejectedReason: String? = null
+    ) {
+        val isConfirmationRequired: Boolean get() = requiresConfirmation
+        val isRejected: Boolean get() = rejectedReason != null
+    }
 
     suspend fun submit(
         commandInput: DomainCommand,
         connection: ConnectionStatus,
         adapter: PoolSystemAdapter?,
-        currentSnapshot: SiteSnapshot?
-    ): SubmitResult = mutex.withLock {
+        currentSnapshot: SiteSnapshot?,
+        capabilities: SystemCapabilities
+    ): SubmitResult {
         val command = commandInput.copy(
             id = commandInput.id.ifBlank { UUID.randomUUID().toString() },
             issuedAtMs = clock()
         )
 
+        val pendingSnapshot = bookkeeping.withLock { _receipts.value }
         val decision = safetyPolicy.validate(
             command,
             SafetyPolicy.Context(
                 connection = connection,
-                pendingCommands = _receipts.value
+                pendingCommands = pendingSnapshot,
+                capabilities = capabilities,
+                snapshot = currentSnapshot
             )
         )
 
         when (decision) {
             is SafetyPolicy.Decision.Reject -> {
-                val receipt = CommandReceipt(
-                    command = command,
-                    lifecycle = CommandLifecycle.Failed,
-                    message = decision.reason,
-                    updatedAtMs = clock()
-                )
-                upsert(receipt)
-                return SubmitResult(receipt)
+                // Rejected preflight — no equipment failure receipt
+                return SubmitResult(rejectedReason = decision.reason)
             }
             is SafetyPolicy.Decision.RequireConfirmation -> {
-                val receipt = CommandReceipt(
-                    command = command,
-                    lifecycle = CommandLifecycle.Failed,
-                    message = "Confirmation required: ${decision.reason}",
-                    updatedAtMs = clock()
-                )
-                // Not pending — blocked until user re-submits with elevatedHeatConfirmed
-                upsert(receipt)
+                // Confirmation is not a failed equipment command
                 return SubmitResult(
-                    receipt = receipt,
                     requiresConfirmation = true,
                     confirmationReason = decision.reason
                 )
@@ -85,48 +83,98 @@ class CommandOrchestrator(
                 updatedAtMs = clock()
             )
             upsert(receipt)
-            return SubmitResult(receipt)
+            return SubmitResult(receipt = receipt)
         }
 
-        val pending = CommandReceipt(
-            command = command,
-            lifecycle = CommandLifecycle.Pending,
-            message = "Command sent — waiting for equipment to report the new state.",
-            updatedAtMs = clock()
-        )
-        upsert(pending)
+        val targetKey = command.targetKey()
+        val targetMutex = targetLocks.getOrPut(targetKey) { Mutex() }
 
-        try {
-            adapter.sendCommand(command)
-        } catch (e: Exception) {
-            val failed = pending.copy(
-                lifecycle = CommandLifecycle.Failed,
-                message = e.message ?: "Adapter failed to send command",
+        return targetMutex.withLock {
+            // Re-check duplicate under target lock
+            val stillDup = bookkeeping.withLock {
+                _receipts.value.any {
+                    it.lifecycle == CommandLifecycle.Pending &&
+                        it.command.targetKey() == targetKey &&
+                        similarIntent(it.command, command)
+                }
+            }
+            if (stillDup) {
+                return@withLock SubmitResult(
+                    rejectedReason = "A matching command is already pending for this equipment."
+                )
+            }
+
+            val pending = CommandReceipt(
+                command = command,
+                lifecycle = CommandLifecycle.Pending,
+                message = "Sending command…",
                 updatedAtMs = clock()
             )
-            upsert(failed)
-            return SubmitResult(failed)
+            upsert(pending)
+
+            try {
+                adapter.sendCommand(command)
+            } catch (e: Exception) {
+                val failed = pending.copy(
+                    lifecycle = CommandLifecycle.Failed,
+                    message = e.message ?: "Adapter failed to send command",
+                    updatedAtMs = clock()
+                )
+                upsert(failed)
+                return@withLock SubmitResult(receipt = failed)
+            }
+
+            upsert(
+                pending.copy(
+                    message = "Write accepted by adapter; confirming against reported state…",
+                    updatedAtMs = clock()
+                )
+            )
+
+            val confirmed = awaitConfirmation(adapter, command)
+            upsert(confirmed)
+            SubmitResult(receipt = confirmed)
         }
+    }
 
-        // Write accepted by adapter/session only — still Pending until state evidence
-        val afterWrite = pending.copy(
-            message = "Write accepted by adapter; confirming against reported state…",
-            updatedAtMs = clock()
-        )
-        upsert(afterWrite)
-
-        val confirmed = awaitConfirmation(adapter, command, currentSnapshot)
-        upsert(confirmed)
-        return SubmitResult(confirmed)
+    private fun similarIntent(a: DomainCommand, b: DomainCommand): Boolean {
+        if (a.kind != b.kind) return false
+        return when (a.kind) {
+            DomainCommandKind.SET_CIRCUIT -> a.circuitId == b.circuitId
+            DomainCommandKind.SET_HEAT_SETPOINT,
+            DomainCommandKind.SET_HEAT_MODE -> a.bodyId == b.bodyId
+            DomainCommandKind.SEND_LIGHT_PROGRAM -> a.lightProgramId == b.lightProgramId
+        }
     }
 
     private suspend fun awaitConfirmation(
         adapter: PoolSystemAdapter,
-        command: DomainCommand,
-        baseline: SiteSnapshot?
+        command: DomainCommand
     ): CommandReceipt {
+        // Lights: no reported program channel on ScreenLogic — honest unverified outcome
+        if (command.kind == DomainCommandKind.SEND_LIGHT_PROGRAM) {
+            return try {
+                adapter.refresh()
+                CommandReceipt(
+                    command = command,
+                    lifecycle = CommandLifecycle.SentUnverified,
+                    message = "Command was sent, but this controller does not report the active light program.",
+                    evidence = ConfirmationEvidence.NO_CHANNEL,
+                    updatedAtMs = clock()
+                )
+            } catch (e: Exception) {
+                CommandReceipt(
+                    command = command,
+                    lifecycle = CommandLifecycle.Failed,
+                    message = e.message ?: "Light command send could not be verified; session unhealthy.",
+                    evidence = ConfirmationEvidence.TRANSPORT_ACK,
+                    updatedAtMs = clock()
+                )
+            }
+        }
+
         val deadline = clock() + confirmTimeoutMs
-        var lastSnapshot = baseline
+        var lastSnapshot: SiteSnapshot? = null
         while (clock() < deadline) {
             try {
                 val snap = adapter.refresh()
@@ -136,22 +184,22 @@ class CommandOrchestrator(
                         command = command,
                         lifecycle = CommandLifecycle.Applied,
                         message = "Equipment reported the requested state.",
+                        evidence = ConfirmationEvidence.REPORTED_STATE,
                         updatedAtMs = clock()
                     )
                 }
             } catch (_: Exception) {
-                // Keep polling until timeout; session layer may mark stale separately
             }
             delay(pollIntervalMs)
         }
 
-        // Final check
         lastSnapshot?.let {
             if (isApplied(command, it)) {
                 return CommandReceipt(
                     command = command,
                     lifecycle = CommandLifecycle.Applied,
                     message = "Equipment reported the requested state.",
+                    evidence = ConfirmationEvidence.REPORTED_STATE,
                     updatedAtMs = clock()
                 )
             }
@@ -162,6 +210,7 @@ class CommandOrchestrator(
             lifecycle = CommandLifecycle.TimedOut,
             message = "Timed out waiting for equipment to report the requested state. " +
                 "The command may still have been received — check status and try again if needed.",
+            evidence = ConfirmationEvidence.REPORTED_STATE,
             updatedAtMs = clock()
         )
     }
@@ -171,45 +220,30 @@ class CommandOrchestrator(
             DomainCommandKind.SET_CIRCUIT -> {
                 val id = command.circuitId ?: return false
                 val on = command.circuitOn ?: return false
-                snapshot.circuits.any { it.id == id && it.isOn == on }
+                snapshot.circuit(id)?.isOn == on
             }
             DomainCommandKind.SET_HEAT_SETPOINT -> {
                 val bodyId = command.bodyId ?: return false
                 val temp = command.temperature ?: return false
-                bodyOf(snapshot, bodyId)?.heatSetPoint == temp
+                snapshot.body(bodyId)?.heatSetPoint == temp
             }
             DomainCommandKind.SET_HEAT_MODE -> {
                 val bodyId = command.bodyId ?: return false
                 val mode = command.heatMode ?: return false
-                bodyOf(snapshot, bodyId)?.heatMode == mode
+                snapshot.body(bodyId)?.heatMode == mode
             }
-            DomainCommandKind.SEND_LIGHT_COMMAND -> {
-                // Light shows are not fully reflected as discrete reported state on ScreenLogic.
-                // Treat presence of a post-send successful refresh as insufficient alone.
-                // For lights, "applied" only when adapter has no error and we saw a fresh snapshot
-                // after send — caller may mark applied if light command has no state channel.
-                // Phase 1: light commands confirm via snapshot asOf advancing after send + no throw,
-                // but still require a refresh that succeeds (handled by loop). Without a reported
-                // light mode field, we cannot truly verify — leave as timeout unless snapshot is
-                // fresher than command issue time (weak confirmation).
-                snapshot.asOfMs >= command.issuedAtMs
-            }
+            DomainCommandKind.SEND_LIGHT_PROGRAM -> false
         }
     }
 
-    private fun bodyOf(snapshot: SiteSnapshot, bodyId: Int): BodyState? = when (bodyId) {
-        0 -> snapshot.pool
-        1 -> snapshot.spa
-        else -> null
-    }
-
-    private fun upsert(receipt: CommandReceipt) {
+    private suspend fun upsert(receipt: CommandReceipt) = bookkeeping.withLock {
         val others = _receipts.value.filterNot { it.command.id == receipt.command.id }
         _receipts.value = (listOf(receipt) + others).take(40)
     }
 
     fun clear() {
         _receipts.value = emptyList()
+        targetLocks.clear()
     }
 
     companion object {

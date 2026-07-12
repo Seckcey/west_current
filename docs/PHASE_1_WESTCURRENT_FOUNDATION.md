@@ -3,157 +3,149 @@
 **Product:** WestCurrent by 8 West Ventures, LLC  
 **Branch:** `phase-1-westcurrent-foundation`  
 **Baseline:** `d12af9d` on `main`  
-**Date:** 2026-07-11  
+**Phase 1.1 corrections:** applied on same branch after review  
 
 ---
 
-## 1. Goals completed
+## Phase 1.1 Review Corrections
 
-1. Visible rebrand to **WestCurrent by 8 West Ventures** (display name, connect copy, theme alias).  
-2. Vendor-neutral **domain models** under `domain/`.  
-3. **`PoolSystemAdapter`** boundary interface.  
-4. **`ScreenLogicAdapter`** wrapping existing protocol client/discovery/remote login.  
-5. **`SimulatorAdapter`** promoted from demo engine concepts (delay, fail, hang/timeout, loss, reconnect).  
-6. **Command lifecycle:** Pending → Applied / Failed / TimedOut via `CommandOrchestrator`.  
-7. Success requires **reported-state confirmation** when possible (circuits, heat).  
-8. Normalized **connection states** (Disconnected, Connecting, Local, Remote, Simulator, Reconnecting, Stale, Auth required, Failed).  
-9. **Last-known state preserved** on temporary refresh/connection failures.  
-10. UI shows **connection path + last updated**.  
-11. **Discovery parse fix** (port at offset 8, type==2) + fixtures.  
-12. **SafetyPolicy v0** (range reject, elevated spa confirm, unsupported/disconnected/duplicate).  
-13. **SecureSettingsStore** + EncryptedSharedPreferences Android implementation.  
-14. Compose UI consumes **domain types only** (no protocol imports in UI).  
-15. Expanded unit tests.  
-16. This document.
-
-**Package name** remains `com.pentaircontrol.pool` (explicitly out of scope for migration).
+| Review finding | Correction |
+|----------------|------------|
+| Domain `HeatMode` / `LightCommand` carried protocol integers | Domain heat modes are semantic-only; light programs are adapter-declared `LightProgram` + opaque `LightProgramId`; ScreenLogic packet ints live in `ScreenLogicHeatMapper` / `ScreenLogicLightPrograms` |
+| Raw body/circuit ints as universal IDs | Opaque `BodyId` / `CircuitId` value classes; ScreenLogic creates `screenlogic:body:N` / `screenlogic:circuit:N` only inside the adapter |
+| Forced pool+spa on snapshot | `SiteSnapshot.bodies: List<BodyState>` with helpers `primaryPool()` / `primarySpa()`; pool-only and spa-only supported |
+| `DEFAULT_SUPPORTED` always allowed all commands | Removed; `SystemCapabilities` from active snapshot required for validation |
+| Light success via `asOfMs` | New lifecycle `SentUnverified` + honest messaging; never “Equipment reported the requested state” for lights |
+| Confirmation-required heat recorded as Failed | Preflight returns `requiresConfirmation` with **no** receipt |
+| Stale/reconnecting messages unreachable | SafetyPolicy evaluates Reconnecting → Stale → Auth → Connecting → Failed → Disconnected before live states |
+| `AndroidSecureSettingsStore` claimed secure encryption | Renamed to `AppPreferencesStore` / `AndroidAppPreferencesStore` — **app-private, not encrypted**; remember system code opt-in default **false** |
+| Weak architecture tests | Expanded tests for mapping ownership, pool-only, full SiteSession rejection paths, light unverified, confirmation without Failed |
+| Global mutex for entire confirm loop | Target-scoped locks per command target; bookkeeping mutex only for receipts |
+| Dual production paths (`PoolRepository` / `DemoPoolEngine`) | **Deleted** — only `SiteSession` production path remains |
 
 ---
 
-## 2. Architecture before → after
-
-### Before (Phase 0)
-
-```text
-UI → PoolViewModel → PoolRepository → ScreenLogicClient / DemoPoolEngine
-UI imported data models shared with protocol DTOs
-No command confirmation; poll-only refresh hard-failed session
-```
-
-### After (Phase 1)
+## Architecture (current)
 
 ```text
 UI (domain types only)
   → PoolViewModel
     → SiteSession
-        → SafetyPolicy
-        → CommandOrchestrator  (Pending/Applied/Failed/TimedOut)
+        → SafetyPolicy (capabilities + snapshot + connection state order)
+        → CommandOrchestrator (Pending / Applied / SentUnverified / Failed / TimedOut)
         → PoolSystemAdapter
-             ├─ ScreenLogicAdapter → protocol/* (ScreenLogicClient, Discovery, RemoteLogin)
-             └─ SimulatorAdapter
-        → SecureSettingsStore
+             ├─ ScreenLogicAdapter → protocol/* + ScreenLogic* mappers
+             └─ SimulatorAdapter (configurable capabilities / bodies)
+        → AppPreferencesStore (app-private prefs, not encrypted)
 ```
 
-**Rules enforced**
-
-- UI must not import `protocol.*` or message codes.  
-- Domain has no Pentair packet IDs.  
-- Future Jandy adapter implements `PoolSystemAdapter` without UI rewrite.
+**Vendor-neutral:** domain package has no packet codes.  
+**Vendor-owned:** ScreenLogic heat ints, light program ints, discovery layout, TCP session.
 
 ---
 
-## 3. Key packages
+## Identifiers
 
-| Package | Role |
-|---------|------|
-| `domain` | Models, adapter port, SafetyPolicy, CommandOrchestrator |
-| `adapter.screenlogic` | ScreenLogicAdapter, mapper, domain discovery wrapper |
-| `adapter.simulator` | SimulatorAdapter |
-| `session` | SiteSession façade |
-| `settings` | Secure settings abstraction |
-| `protocol` | Unchanged protocol codecs + fixed discovery parser |
-| `ui` | Compose on domain state |
-
-Legacy `data/PoolRepository.kt` and `DemoPoolEngine.kt` remain in tree as historical POC code; the live path is `SiteSession`.
+| Type | Example | Notes |
+|------|---------|--------|
+| `BodyId` | `screenlogic:body:0`, `simulator:body:pool` | Opaque; do not parse in UI/session/safety |
+| `CircuitId` | `screenlogic:circuit:500` | Opaque |
+| `LightProgramId` | `screenlogic:light:party` | Opaque; programs listed by adapter |
 
 ---
 
-## 4. Command confirmation behavior
+## Command lifecycle
 
-| Kind | Confirmation |
-|------|----------------|
-| Circuit on/off | Reported circuit `isOn` matches desired |
-| Heat setpoint | Reported body `heatSetPoint` matches |
-| Heat mode | Reported `heatMode` matches |
-| Lights | Weak: successful post-send refresh with fresher `asOf` (no discrete light state in protocol snapshot) |
-
-TCP/write acceptance alone leaves command **Pending**.  
-If write fails → **Failed**.  
-If state never matches within timeout → **TimedOut**.
+| State | Meaning |
+|-------|---------|
+| Pending | Waiting for evidence |
+| Applied | Reported state matches request (circuits/heat) |
+| SentUnverified | Transport OK; no controller proof (light programs) |
+| Failed | Send failed |
+| TimedOut | Confirmation window expired |
 
 ---
 
-## 5. SafetyPolicy v0
+## Capabilities
 
-- Reject out-of-range spa/pool temps (**no silent clamp**).  
-- Spa ≥ elevated threshold (default 100°F) requires explicit confirmation flag.  
-- Reject unsupported kinds, disconnected/stale/reconnecting, duplicate pending commands.  
-- Human-readable rejection reasons.
+`SiteSnapshot.capabilities: SystemCapabilities` includes:
 
----
+- `commandKinds`
+- `controllableCircuits`
+- `heatCapableBodies`
+- `lightPrograms`
 
-## 6. Secure storage decision
-
-- Interface: `SecureSettingsStore` (swappable implementations).  
-- Android: `AndroidSecureSettingsStore` using **app-private SharedPreferences** (`MODE_PRIVATE`) for Phase 1.  
-- EncryptedSharedPreferences can replace the Android implementation later without UI/session changes.  
-- Tests: `InMemorySecureSettingsStore`.  
-- Phase 1 stores optional **last system code** only (not passwords).
+`SiteSession` always passes active snapshot capabilities into SafetyPolicy. Empty means none, not all.
 
 ---
 
-## 7. Discovery correction
+## Storage (truthful)
 
-Community layout (node-screenlogic):
-
-- `type` int32 @ 0 (must be 2)  
-- `port` int16 @ **8** (not @ 4)  
-- name from offset 12  
-
-Implemented in `protocol.ScreenLogicDiscoveryParser` with unit fixtures.
-
----
-
-## 8. Known limitations
-
-- Light command confirmation is not true equipment-state proof.  
-- ScreenLogic adapter still uses legacy `data.*` DTOs internally (mapped at boundary).  
-- No schedule/pump/chlor/chem write (out of scope).  
-- No automatic multi-strategy reconnect beyond poll-driven Reconnecting/Stale.  
-- Package id still `com.pentaircontrol.pool`.  
-- Real hardware not exercised in this sprint (simulator + unit tests only).
+- Interface: `AppPreferencesStore`
+- Android: `AndroidAppPreferencesStore` → `MODE_PRIVATE` SharedPreferences
+- **Not encrypted at rest**
+- Optional last system code only when user checks remember (default unchecked)
+- Passwords never stored
+- Follow-up: Keystore encryption before release
 
 ---
 
-## 9. Verification
+## Command concurrency
+
+- Receipt list updates under a short bookkeeping mutex
+- Conflicting commands to the **same target** serialize on a target-scoped mutex
+- Unrelated targets do not wait on each other’s full confirmation timeout
+
+---
+
+## Legacy code
+
+| File | Status |
+|------|--------|
+| `data/PoolRepository.kt` | **Removed** |
+| `data/DemoPoolEngine.kt` | **Removed** |
+| `data/Models.kt` | Retained as **protocol-layer DTO** used by ScreenLogicClient status path only |
+| Old “Secure*” settings names | Replaced by AppPreferences* (typealiases removed with files) |
+
+---
+
+## Known limitations
+
+- ScreenLogic still maps both pool and spa bodies from status when the panel reports them; a true “pool-only” EasyTouch still returns two body blocks in many firmwares — domain can represent pool-only via simulator and future config filtering
+- Light programs cannot be state-confirmed on ScreenLogic
+- Preferences not encrypted
+- Package name still `com.pentaircontrol.pool`
+- No live hardware exercise in this correction pass
+
+---
+
+## Verification
 
 ```text
-.\gradlew.bat test
-.\gradlew.bat assembleDebug
+.\gradlew.bat testDebugUnitTest assembleDebug
+→ BUILD SUCCESSFUL
 ```
 
-Expected: BUILD SUCCESSFUL; Phase 1 unit suite green.
+(Intermediates under `%TEMP%\westcurrent-app-build` to avoid OneDrive locks.)
 
 ---
 
-## 10. Recommended next sprint (Phase 2 sketch)
+## Phase 1 original goals (status after 1.1)
 
-- Harden reconnect + background reliability  
-- Real circuit name decode from controller config  
-- Stronger light/status capability detection  
-- Owner home “ready to swim / health” composites  
-- Begin schedules read path  
+| Goal | Status after 1.1 |
+|------|------------------|
+| Rebrand WestCurrent | Met |
+| Vendor-neutral domain | Met (codes removed) |
+| PoolSystemAdapter | Met |
+| ScreenLogicAdapter | Met |
+| SimulatorAdapter | Met |
+| Command lifecycle + confirmation | Met (+ SentUnverified) |
+| Connection states + last-known | Met |
+| Discovery fix | Met |
+| SafetyPolicy | Met (capabilities + state order) |
+| Secure settings | **Honest rename** — not encryption |
+| UI on domain types | Met |
+| Tests | Expanded |
+| Docs match code | This revision |
 
----
-
-*End of Phase 1 foundation document.*
+**Not merge-ready without another review.** Do not treat Phase 1 as approved solely from this document.

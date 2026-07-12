@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.pentaircontrol.pool.domain.CircuitId
 import com.pentaircontrol.pool.domain.CircuitState
 import com.pentaircontrol.pool.ui.theme.PoolAqua
 import com.pentaircontrol.pool.ui.theme.PoolCard
@@ -33,8 +34,8 @@ import com.pentaircontrol.pool.ui.theme.PoolTeal
 fun CircuitsScreen(
     circuits: List<CircuitState>,
     controlsEnabled: Boolean,
-    pendingCircuitId: Int?,
-    onToggle: (circuitId: Int, currentlyOn: Boolean) -> Unit
+    pendingCircuitId: CircuitId?,
+    onToggle: (CircuitId, Boolean) -> Unit
 ) {
     if (circuits.isEmpty()) {
         Column(
@@ -70,7 +71,7 @@ fun CircuitsScreen(
                 modifier = Modifier.padding(bottom = 4.dp)
             )
         }
-        items(circuits, key = { it.id }) { circuit ->
+        items(circuits, key = { it.id.value }) { circuit ->
             val pending = pendingCircuitId == circuit.id
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -85,11 +86,12 @@ fun CircuitsScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(circuit.displayName, fontWeight = FontWeight.SemiBold)
                         Text(
                             when {
                                 pending -> "Pending confirmation…"
+                                !circuit.isControllable -> "Not controllable"
                                 circuit.hasDelay -> "Delay active"
                                 else -> "Reported ${if (circuit.isOn) "ON" else "OFF"}"
                             },
@@ -99,16 +101,14 @@ fun CircuitsScreen(
                     }
                     if (pending) {
                         CircularProgressIndicator(
-                            modifier = Modifier
-                                .padding(end = 12.dp)
-                                .size(20.dp),
+                            modifier = Modifier.padding(end = 12.dp).size(20.dp),
                             strokeWidth = 2.dp
                         )
                     }
                     Switch(
                         checked = circuit.isOn,
                         onCheckedChange = { onToggle(circuit.id, circuit.isOn) },
-                        enabled = controlsEnabled && !pending,
+                        enabled = controlsEnabled && !pending && circuit.isControllable,
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = PoolDeep,
                             checkedTrackColor = PoolAqua,

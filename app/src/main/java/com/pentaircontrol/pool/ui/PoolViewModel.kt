@@ -1,20 +1,22 @@
 package com.pentaircontrol.pool.ui
 
 import android.app.Application
-import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.pentaircontrol.pool.domain.BodyId
+import com.pentaircontrol.pool.domain.CommandLifecycle
 import com.pentaircontrol.pool.domain.CommandReceipt
+import com.pentaircontrol.pool.domain.CircuitId
 import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.HeatMode
-import com.pentaircontrol.pool.domain.LightCommand
+import com.pentaircontrol.pool.domain.LightProgramId
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.session.SiteSession
-import com.pentaircontrol.pool.settings.AndroidSecureSettingsStore
-import com.pentaircontrol.pool.settings.InMemorySecureSettingsStore
-import com.pentaircontrol.pool.settings.SecureSettingsStore
+import com.pentaircontrol.pool.settings.AndroidAppPreferencesStore
+import com.pentaircontrol.pool.settings.AppPreferencesStore
+import com.pentaircontrol.pool.settings.InMemoryAppPreferencesStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -22,8 +24,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 /**
- * UI ViewModel — depends only on [SiteSession] and domain types.
- * Must not import ScreenLogic protocol models or message codes.
+ * UI ViewModel — domain types only. No protocol models or packet codes.
  */
 class PoolViewModel(
     private val session: SiteSession
@@ -65,7 +66,7 @@ class PoolViewModel(
         viewModelScope.launch { session.connectManual(ip, port, password) }
     }
 
-    fun connectRemote(systemCode: String, password: String, remember: Boolean = true) {
+    fun connectRemote(systemCode: String, password: String, remember: Boolean = false) {
         viewModelScope.launch { session.connectRemote(systemCode, password, remember) }
     }
 
@@ -77,18 +78,18 @@ class PoolViewModel(
         viewModelScope.launch { session.disconnect() }
     }
 
-    fun toggleCircuit(circuitId: Int, currentlyOn: Boolean) {
+    fun toggleCircuit(circuitId: CircuitId, currentlyOn: Boolean) {
         viewModelScope.launch {
-            val receipt = session.toggleCircuit(circuitId, currentlyOn)
-            _statusMessage.value = receipt.message ?: receipt.lifecycle.name
+            val result = session.toggleCircuit(circuitId, currentlyOn)
+            publishResult(result)
         }
     }
 
-    fun setHeatSetPoint(bodyId: Int, temp: Int) {
+    fun setHeatSetPoint(bodyId: BodyId, temp: Int) {
         viewModelScope.launch {
             val result = session.setHeatSetPoint(bodyId, temp, elevatedConfirmed = false)
             if (!result.requiresConfirmation) {
-                _statusMessage.value = result.receipt.message ?: result.receipt.lifecycle.name
+                publishResult(result)
             }
         }
     }
@@ -102,7 +103,7 @@ class PoolViewModel(
                 temperature = pending.temperature,
                 elevatedConfirmed = true
             )
-            _statusMessage.value = result.receipt.message ?: result.receipt.lifecycle.name
+            publishResult(result)
         }
     }
 
@@ -110,75 +111,49 @@ class PoolViewModel(
         session.clearPendingConfirmation()
     }
 
-    fun setHeatMode(bodyId: Int, mode: HeatMode) {
+    fun setHeatMode(bodyId: BodyId, mode: HeatMode) {
         viewModelScope.launch {
-            val receipt = session.setHeatMode(bodyId, mode)
-            _statusMessage.value = receipt.message ?: receipt.lifecycle.name
+            publishResult(session.setHeatMode(bodyId, mode))
         }
     }
 
-    fun sendLightCommand(command: LightCommand) {
+    fun sendLightProgram(programId: LightProgramId) {
         viewModelScope.launch {
-            val receipt = session.sendLight(command)
-            _statusMessage.value = receipt.message ?: receipt.lifecycle.name
+            publishResult(session.sendLightProgram(programId))
         }
+    }
+
+    private fun publishResult(result: com.pentaircontrol.pool.domain.CommandOrchestrator.SubmitResult) {
+        when {
+            result.rejectedReason != null ->
+                _statusMessage.value = result.rejectedReason
+            result.receipt != null ->
+                _statusMessage.value = formatReceipt(result.receipt)
+        }
+    }
+
+    private fun formatReceipt(receipt: CommandReceipt): String {
+        val prefix = when (receipt.lifecycle) {
+            CommandLifecycle.Pending -> "Pending"
+            CommandLifecycle.Applied -> "Confirmed"
+            CommandLifecycle.SentUnverified -> "Sent (unverified)"
+            CommandLifecycle.Failed -> "Failed"
+            CommandLifecycle.TimedOut -> "Timed out"
+        }
+        return listOfNotNull(prefix, receipt.message).joinToString(": ")
     }
 
     fun clearStatusMessage() {
         _statusMessage.value = null
     }
-
-    companion object {
-        fun factory(app: Application): ViewModelProvider.Factory =
-            object : ViewModelProvider.Factory {
-                @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    val settings: SecureSettingsStore = try {
-                        AndroidSecureSettingsStore(app)
-                    } catch (_: Exception) {
-                        InMemorySecureSettingsStore()
-                    }
-                    val session = SiteSession(
-                        scope = (app as? androidx.lifecycle.ViewModelStoreOwner)
-                            ?.let { kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate) }
-                            ?: kotlinx.coroutines.CoroutineScope(
-                                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
-                            ),
-                        settings = settings
-                    )
-                    // Prefer viewModelScope via a thin holder — construct session with a dedicated scope
-                    return PoolViewModel(
-                        SiteSession(
-                            scope = kotlinx.coroutines.CoroutineScope(
-                                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default
-                            ),
-                            settings = settings
-                        )
-                    ) as T
-                }
-            }
-
-        /** Test / desktop-friendly factory without Android secure prefs. */
-        fun factoryForTests(
-            session: SiteSession
-        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
-            @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return PoolViewModel(session) as T
-            }
-        }
-    }
 }
 
-/**
- * Application-scoped factory using [AndroidViewModel] pattern via custom provider in MainActivity.
- */
 class PoolViewModelFactory(
     private val application: Application
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        val settings = AndroidSecureSettingsStore(application)
+        val settings: AppPreferencesStore = AndroidAppPreferencesStore(application)
         val session = SiteSession(
             scope = kotlinx.coroutines.CoroutineScope(
                 kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default

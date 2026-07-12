@@ -1,9 +1,11 @@
 package com.pentaircontrol.pool.adapter.simulator
 
+import com.pentaircontrol.pool.domain.BodyId
 import com.pentaircontrol.pool.domain.BodyKind
 import com.pentaircontrol.pool.domain.BodyState
 import com.pentaircontrol.pool.domain.Capability
 import com.pentaircontrol.pool.domain.ChemistrySnapshot
+import com.pentaircontrol.pool.domain.CircuitId
 import com.pentaircontrol.pool.domain.CircuitState
 import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.ConnectionStatus
@@ -11,8 +13,12 @@ import com.pentaircontrol.pool.domain.ConnectionTarget
 import com.pentaircontrol.pool.domain.DomainCommand
 import com.pentaircontrol.pool.domain.DomainCommandKind
 import com.pentaircontrol.pool.domain.HeatMode
+import com.pentaircontrol.pool.domain.LightActionCategory
+import com.pentaircontrol.pool.domain.LightProgram
+import com.pentaircontrol.pool.domain.LightProgramId
 import com.pentaircontrol.pool.domain.PoolSystemAdapter
 import com.pentaircontrol.pool.domain.SiteSnapshot
+import com.pentaircontrol.pool.domain.SystemCapabilities
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,8 +27,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Configurable in-process equipment simulator for development and automated tests.
- * Never talks to real hardware.
+ * Configurable in-process equipment simulator. Never talks to real hardware.
+ * Capabilities and body set are configurable for limited-system tests.
  */
 class SimulatorAdapter(
     private val config: Config = Config()
@@ -33,13 +39,17 @@ class SimulatorAdapter(
         val applyDelayMs: Long = 300L,
         val failNextCommand: Boolean = false,
         val timeoutNextCommand: Boolean = false,
-        /** If true, sendCommand blocks longer than typical confirm timeout without applying. */
         val hangCommandMs: Long = 0L,
         val disconnectAfterCommands: Int = 0,
-        val failNextRefresh: Boolean = false
+        val failNextRefresh: Boolean = false,
+        /** Which bodies to expose: POOL, SPA, or both. */
+        val bodyKinds: Set<BodyKind> = setOf(BodyKind.POOL, BodyKind.SPA),
+        val supportCircuits: Boolean = true,
+        val supportHeat: Boolean = true,
+        val supportLights: Boolean = true
     )
 
-    override val adapterId: String = "westcurrent.simulator"
+    override val adapterId: String = ADAPTER_ID
     override val displayName: String = "WestCurrent Simulator"
 
     private val mutex = Mutex()
@@ -53,23 +63,25 @@ class SimulatorAdapter(
     private val _connection = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
     override val connection: StateFlow<ConnectionStatus> = _connection.asStateFlow()
 
-    private var state = initialSnapshot(config.profileName)
+    private var state = initialSnapshot(config)
     private val _snapshot = MutableStateFlow<SiteSnapshot?>(null)
     override val snapshot: StateFlow<SiteSnapshot?> = _snapshot.asStateFlow()
 
-    override val capabilities: Set<Capability> = setOf(
-        Capability.CIRCUIT_TOGGLE,
-        Capability.HEAT_SETPOINT,
-        Capability.HEAT_MODE,
-        Capability.LIGHT_SHOW
-    )
+    override val capabilities: Set<Capability>
+        get() = buildSet {
+            if (config.supportCircuits) add(Capability.CIRCUIT_TOGGLE)
+            if (config.supportHeat) {
+                add(Capability.HEAT_SETPOINT)
+                add(Capability.HEAT_MODE)
+            }
+            if (config.supportLights) add(Capability.LIGHT_COMMAND)
+        }
 
-    /** Test hooks */
     fun armFailNextCommand() {
         failNext = true
     }
 
-    fun armTimeoutNextCommand(hangMs: Long = 15_000L) {
+    fun armTimeoutNextCommand(hangMs: Long = 0L) {
         timeoutNext = true
         this.hangMs = hangMs
     }
@@ -94,7 +106,7 @@ class SimulatorAdapter(
 
     override suspend fun connect(target: ConnectionTarget) = mutex.withLock {
         _connection.value = ConnectionStatus.Connecting
-        delay(50)
+        delay(20)
         if (target !is ConnectionTarget.Simulator) {
             _connection.value = ConnectionStatus.ConnectionFailed(
                 "SimulatorAdapter only accepts ConnectionTarget.Simulator"
@@ -103,7 +115,7 @@ class SimulatorAdapter(
         }
         connected = true
         commandsSent = 0
-        state = initialSnapshot(target.profileName)
+        state = initialSnapshot(config.copy(profileName = target.profileName))
         _snapshot.value = state
         _connection.value = ConnectionStatus.Simulator(target.profileName)
     }
@@ -111,7 +123,6 @@ class SimulatorAdapter(
     override suspend fun disconnect() = mutex.withLock {
         connected = false
         _connection.value = ConnectionStatus.Disconnected
-        // Keep last snapshot for last-known-state testing
     }
 
     override suspend fun refresh(): SiteSnapshot = mutex.withLock {
@@ -132,7 +143,6 @@ class SimulatorAdapter(
             )
             throw IllegalStateException("Simulated refresh failure")
         }
-        // Mild heater drift
         state = tick(state)
         _snapshot.value = state
         _connection.value = ConnectionStatus.Simulator(config.profileName)
@@ -151,12 +161,10 @@ class SimulatorAdapter(
             val wait = hangMs
             hangMs = 0
             delay(wait)
-            // Still do not apply after hang — tests long send path
             return
         }
         if (timeoutNext) {
             timeoutNext = false
-            // Write "accepted" but equipment state never changes — confirmation times out
             return
         }
         delay(config.applyDelayMs)
@@ -194,36 +202,27 @@ class SimulatorAdapter(
             DomainCommandKind.SET_HEAT_SETPOINT -> {
                 val bodyId = command.bodyId ?: return current
                 val temp = command.temperature ?: return current
-                when (bodyId) {
-                    0 -> current.copy(
-                        pool = current.pool.copy(heatSetPoint = temp),
-                        asOfMs = now
-                    )
-                    1 -> current.copy(
-                        spa = current.spa.copy(heatSetPoint = temp),
-                        asOfMs = now
-                    )
-                    else -> current
-                }
+                current.copy(
+                    bodies = current.bodies.map {
+                        if (it.id == bodyId) it.copy(heatSetPoint = temp) else it
+                    },
+                    asOfMs = now
+                )
             }
             DomainCommandKind.SET_HEAT_MODE -> {
                 val bodyId = command.bodyId ?: return current
                 val mode = command.heatMode ?: return current
                 val active = mode != HeatMode.OFF && mode != HeatMode.DONT_CHANGE
-                when (bodyId) {
-                    0 -> current.copy(
-                        pool = current.pool.copy(heatMode = mode, heatActive = active),
-                        asOfMs = now
-                    )
-                    1 -> current.copy(
-                        spa = current.spa.copy(heatMode = mode, heatActive = active),
-                        asOfMs = now
-                    )
-                    else -> current
-                }
+                current.copy(
+                    bodies = current.bodies.map {
+                        if (it.id == bodyId) it.copy(heatMode = mode, heatActive = active) else it
+                    },
+                    asOfMs = now
+                )
             }
-            DomainCommandKind.SEND_LIGHT_COMMAND -> {
-                val lightsOn = command.lightCommand?.name != "ALL_OFF"
+            DomainCommandKind.SEND_LIGHT_PROGRAM -> {
+                val program = command.lightProgramId?.let { current.lightProgram(it) }
+                val lightsOn = program?.category != LightActionCategory.OFF
                 current.copy(
                     circuits = current.circuits.map { c ->
                         if (c.displayName.contains("Light", ignoreCase = true)) {
@@ -237,57 +236,105 @@ class SimulatorAdapter(
     }
 
     private fun tick(current: SiteSnapshot): SiteSnapshot {
-        val pool = current.pool
-        val spa = current.spa
-        val newPool = if (pool.heatActive && pool.currentTemp < pool.heatSetPoint) {
-            pool.copy(currentTemp = pool.currentTemp + 1)
-        } else pool
-        val newSpa = if (spa.heatActive && spa.currentTemp < spa.heatSetPoint) {
-            spa.copy(currentTemp = spa.currentTemp + 1)
-        } else spa
-        return current.copy(
-            pool = newPool,
-            spa = newSpa,
-            asOfMs = System.currentTimeMillis()
-        )
+        val bodies = current.bodies.map { body ->
+            val set = body.heatSetPoint ?: return@map body
+            val cur = body.currentTemp ?: return@map body
+            if (body.heatActive && cur < set) body.copy(currentTemp = cur + 1) else body
+        }
+        return current.copy(bodies = bodies, asOfMs = System.currentTimeMillis())
     }
 
     companion object {
-        fun initialSnapshot(profileName: String): SiteSnapshot = SiteSnapshot(
-            pool = BodyState(
-                bodyId = 0,
-                kind = BodyKind.POOL,
-                displayName = "Pool",
-                currentTemp = 82,
-                heatSetPoint = 86,
-                heatMode = HeatMode.OFF,
-                heatActive = false
-            ),
-            spa = BodyState(
-                bodyId = 1,
-                kind = BodyKind.SPA,
-                displayName = "Spa",
-                currentTemp = 97,
-                heatSetPoint = 100,
-                heatMode = HeatMode.HEATER,
-                heatActive = true
-            ),
-            airTemp = 78,
-            freezeMode = false,
-            circuits = listOf(
-                CircuitState(500, "Spa", isOn = true),
-                CircuitState(501, "Waterfall", isOn = false),
-                CircuitState(502, "Pool Light", isOn = true),
-                CircuitState(503, "Spa Light", isOn = true),
-                CircuitState(504, "Cleaner", isOn = false),
-                CircuitState(505, "Pool Low", isOn = true),
-                CircuitState(506, "Yard Light", isOn = false),
-                CircuitState(508, "Pool High", isOn = false)
-            ),
-            chemistry = ChemistrySnapshot(pH = 7.4f, orp = 720, saltPpm = 3200),
-            controllerVersion = "Simulator 1.0 ($profileName)",
-            asOfMs = System.currentTimeMillis(),
-            source = ConnectionPath.SIMULATOR
-        )
+        const val ADAPTER_ID = "westcurrent.simulator"
+
+        fun bodyId(kind: BodyKind): BodyId = when (kind) {
+            BodyKind.POOL -> BodyId("simulator:body:pool")
+            BodyKind.SPA -> BodyId("simulator:body:spa")
+            BodyKind.OTHER -> BodyId("simulator:body:other")
+        }
+
+        fun circuitId(key: String): CircuitId = CircuitId("simulator:circuit:$key")
+
+        fun lightId(key: String): LightProgramId = LightProgramId("simulator:light:$key")
+
+        fun initialSnapshot(config: Config): SiteSnapshot {
+            val bodies = buildList {
+                if (BodyKind.POOL in config.bodyKinds) {
+                    add(
+                        BodyState(
+                            id = bodyId(BodyKind.POOL),
+                            kind = BodyKind.POOL,
+                            displayName = "Pool",
+                            currentTemp = 82,
+                            heatSetPoint = 86,
+                            heatMode = HeatMode.OFF,
+                            heatActive = false,
+                            supportsHeat = config.supportHeat
+                        )
+                    )
+                }
+                if (BodyKind.SPA in config.bodyKinds) {
+                    add(
+                        BodyState(
+                            id = bodyId(BodyKind.SPA),
+                            kind = BodyKind.SPA,
+                            displayName = "Spa",
+                            currentTemp = 97,
+                            heatSetPoint = 100,
+                            heatMode = HeatMode.HEATER,
+                            heatActive = true,
+                            supportsHeat = config.supportHeat
+                        )
+                    )
+                }
+            }
+            val circuits = if (config.supportCircuits) {
+                listOf(
+                    CircuitState(circuitId("spa"), "Spa", isOn = true),
+                    CircuitState(circuitId("waterfall"), "Waterfall", isOn = false),
+                    CircuitState(circuitId("pool_light"), "Pool Light", isOn = true),
+                    CircuitState(circuitId("spa_light"), "Spa Light", isOn = true),
+                    CircuitState(circuitId("cleaner"), "Cleaner", isOn = false),
+                    CircuitState(circuitId("pool_low"), "Pool Low", isOn = true)
+                )
+            } else emptyList()
+
+            val lights = if (config.supportLights) {
+                listOf(
+                    LightProgram(lightId("all_off"), "All Off", LightActionCategory.OFF, ADAPTER_ID),
+                    LightProgram(lightId("all_on"), "All On", LightActionCategory.ON, ADAPTER_ID),
+                    LightProgram(lightId("party"), "Party", LightActionCategory.SET_PROGRAM, ADAPTER_ID),
+                    LightProgram(lightId("blue"), "Blue", LightActionCategory.SET_PROGRAM, ADAPTER_ID),
+                    LightProgram(lightId("hold"), "Hold", LightActionCategory.HOLD, ADAPTER_ID)
+                )
+            } else emptyList()
+
+            val kinds = buildSet {
+                if (config.supportCircuits) add(DomainCommandKind.SET_CIRCUIT)
+                if (config.supportHeat) {
+                    add(DomainCommandKind.SET_HEAT_SETPOINT)
+                    add(DomainCommandKind.SET_HEAT_MODE)
+                }
+                if (config.supportLights) add(DomainCommandKind.SEND_LIGHT_PROGRAM)
+            }
+
+            return SiteSnapshot(
+                bodies = bodies,
+                circuits = circuits,
+                lightPrograms = lights,
+                airTemp = 78,
+                freezeMode = false,
+                chemistry = ChemistrySnapshot(pH = 7.4f, orp = 720, saltPpm = 3200),
+                controllerVersion = "Simulator 1.1 (${config.profileName})",
+                asOfMs = System.currentTimeMillis(),
+                source = ConnectionPath.SIMULATOR,
+                capabilities = SystemCapabilities(
+                    commandKinds = kinds,
+                    controllableCircuits = circuits.filter { it.isControllable }.map { it.id }.toSet(),
+                    heatCapableBodies = bodies.filter { it.supportsHeat }.map { it.id }.toSet(),
+                    lightPrograms = lights.map { it.id }.toSet()
+                )
+            )
+        }
     }
 }
