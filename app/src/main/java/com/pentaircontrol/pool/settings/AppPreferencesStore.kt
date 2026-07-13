@@ -6,12 +6,11 @@ package com.pentaircontrol.pool.settings
  * Values are stored in MODE_PRIVATE SharedPreferences on Android (or in-memory for tests).
  * That is process/user sandbox isolation, not encryption at rest.
  *
- * Phase 1.2: system codes and passwords are **never** persisted. Only non-sensitive display /
- * preference flags may live here. Connection targets and remote passwords remain in-process
- * memory for the session / bounded reconnect lifetime only.
+ * System codes, passwords, controller addresses, and connection routes are **never**
+ * stored here. Only non-sensitive display / preference flags may live in ordinary prefs.
  *
- * Follow-up (future security sprint): Keystore-backed protected storage if identifiers must
- * be remembered.
+ * Phase 1.6 saved-pool credentials live in a separate AES-GCM vault under
+ * `noBackupFilesDir`, encrypted with an Android Keystore key — never in this store.
  */
 interface AppPreferencesStore {
     fun getString(key: String): String?
