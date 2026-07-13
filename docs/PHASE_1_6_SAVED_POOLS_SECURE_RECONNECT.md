@@ -118,17 +118,17 @@ Random IV per write; never reused by the writer. Max envelope 600_000 bytes (che
 
 `context.noBackupFilesDir / saved_pools_v1.enc`
 
-### AtomicFile (1.6.1)
+### AtomicFile (1.6.1 / 1.6.2)
 
 Production: `android.util.AtomicFile`
 
-- `startWrite()` → write complete envelope → `finishWrite()`  
-- `failWrite()` on any failure  
-- No `File.writeBytes()` fallback over the live vault  
+- Write: `startWrite()` → full envelope → `finishWrite()`; `failWrite()` on failure  
+- Read: **only** via `openRead()` recovery API (not `baseFile` length/exists first)  
+- `FileNotFoundException` → empty vault  
+- Size from opened stream/channel; zero/oversized → `CORRUPT`  
+- No live-vault `writeBytes` fallback  
 
-JVM tests: `SimulatedAtomicVaultFileStore` (same base/`.new` protocol) + `InMemoryVaultFileStore`.
-
-Zero-byte existing vault → `CORRUPT`. Absent vault → `EMPTY`.
+JVM tests: `SimulatedAtomicVaultFileStore` + fault injection. Repository uses `read()` null as empty.
 
 ---
 
@@ -192,7 +192,7 @@ Decrypt system code only when connecting; existing ScreenLogic remote flow; pass
 | Save this pool on this phone | Off |
 | Remember password securely | Off |
 
-### PasswordSaveDecision (1.6.1)
+### PasswordSaveDecision (1.6.1 / 1.6.2)
 
 | Decision | Meaning |
 | --- | --- |
@@ -201,22 +201,26 @@ Decrypt system code only when connecting; existing ScreenLogic remote flow; pass
 | `STORE_NEW` | After success, store provided password |
 | `REMOVE_EXISTING` | Explicit forget / remember-off after replacement success |
 
-Remember-off on a route update does **not** silently erase a stored password. Removal is explicit or after successful replacement with remember off.
+**Normal connect / Save current (1.6.2):** Remember on → `STORE_NEW`; Remember off → `PRESERVE_EXISTING`.
 
-Stored password auth failure: keep profile and old password; prompt for replacement only; update vault only after successful auth.
+**PasswordPromptReason (1.6.2):** `MISSING_PASSWORD` | `REPLACE_REJECTED_STORED_PASSWORD` — carried through the override connection. REPLACE + Remember off → remove known-bad after success.
 
-Settings shows non-secret status only: Password remembered / required / not needed + Forget password action.
+Settings shows **route-specific** remote/local password status and separate Forget actions.
 
 ---
 
-## 10. Controller-identity merge + provisional upgrade
+## 10. Controller-identity merge + provisional upgrade (1.6.2)
 
-1. Prefer exact adapter + controller identity match  
-2. If new connection has identity and no identity match: upgrade exact-route provisional profile (identity null)  
-3. Remote provisional match: normalized full system code  
-4. Local provisional match: address + port  
-5. Never merge different known identities  
-6. Never persist digests of system code/address outside the encrypted vault  
+1. Exact adapter + known controller identity  
+2. New known identity upgrades exact-route profile with stored identity **null**  
+3. Identity-null connection matches exact-route profile with stored identity **null**  
+4. Otherwise separate profile  
+
+Never merge null-identity connections into known-identity profiles. Never merge different known identities.
+
+### Expected identity on session (1.6.2)
+
+In-memory with active target/factory. Cleared on unrelated target, disconnect, close. Enforced on install, automatic reconnect, and explicit retry. Known expected + missing candidate identity → `CONTROLLER_IDENTITY_UNAVAILABLE` reject before publish.
 
 ---
 
@@ -224,7 +228,7 @@ Settings shows non-secret status only: Password remembered / required / not need
 
 ### ConnectionAttemptResult
 
-`Installed` | `Failed` | `Superseded` | `Rejected` | `Closed`
+`Installed` | `Failed` | `Superseded` | `Rejected(code)` | `Closed`
 
 Save / last-success / password / active-profile updates only on **Installed** for that exact attempt generation and target.
 
