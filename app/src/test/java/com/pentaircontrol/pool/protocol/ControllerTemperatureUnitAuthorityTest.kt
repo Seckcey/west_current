@@ -1,25 +1,24 @@
 package com.pentaircontrol.pool.protocol
 
-import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicAdapter
 import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicRemoteTarget
 import com.pentaircontrol.pool.adapter.simulator.SimulatorAdapter
 import com.pentaircontrol.pool.adapter.simulator.SimulatorConnectionTarget
+import com.pentaircontrol.pool.domain.AdapterConnectionTarget
+import com.pentaircontrol.pool.domain.BodyId
+import com.pentaircontrol.pool.domain.BodyKind
+import com.pentaircontrol.pool.domain.BodyState
+import com.pentaircontrol.pool.domain.Capability
 import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.ConnectionStatus
+import com.pentaircontrol.pool.domain.ControllerPreferenceIdentityProvider
+import com.pentaircontrol.pool.domain.DomainCommand
 import com.pentaircontrol.pool.domain.PoolSystemAdapter
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.domain.TemperatureUnitSource
-import com.pentaircontrol.pool.domain.BodyId
-import com.pentaircontrol.pool.domain.BodyKind
-import com.pentaircontrol.pool.domain.BodyState
-import com.pentaircontrol.pool.domain.AdapterConnectionTarget
-import com.pentaircontrol.pool.domain.Capability
-import com.pentaircontrol.pool.domain.DomainCommand
 import com.pentaircontrol.pool.session.ReconnectPolicy
 import com.pentaircontrol.pool.session.SiteSession
-import com.pentaircontrol.pool.settings.ControllerIdentity
 import com.pentaircontrol.pool.settings.ControllerTempUnitStore
 import com.pentaircontrol.pool.settings.InMemoryAppPreferencesStore
 import kotlinx.coroutines.CoroutineScope
@@ -31,13 +30,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Controller-reported temperature scale is authoritative over saved preferences.
+ * Controller-reported temperature scale is authoritative for display, but is
+ * **never persisted** and never rewrites a saved fallback. Saved/manual values
+ * apply only while the controller does not report a scale.
  */
 class ControllerTemperatureUnitAuthorityTest {
 
@@ -48,199 +48,6 @@ class ControllerTemperatureUnitAuthorityTest {
         maxBackoffMs = 0L
     )
 
-    @Test
-    fun structuredConfig_isCelsiusFalse_isFahrenheit() {
-        val client = ScreenLogicClient(
-            com.pentaircontrol.pool.data.GatewayInfo("t", "127.0.0.1", 80),
-            ""
-        )
-        client.applyControllerConfig(
-            ControllerConfigDecoder.buildFixture(
-                circuits = listOf(500 to "Spa"),
-                isCelsius = false
-            )
-        )
-        assertEquals(TemperatureUnit.FAHRENHEIT, client.configuredTemperatureUnit)
-    }
-
-    @Test
-    fun structuredConfig_isCelsiusTrue_isCelsius() {
-        val client = ScreenLogicClient(
-            com.pentaircontrol.pool.data.GatewayInfo("t", "127.0.0.1", 80),
-            ""
-        )
-        client.applyControllerConfig(
-            ControllerConfigDecoder.buildFixture(
-                circuits = listOf(500 to "Spa"),
-                isCelsius = true
-            )
-        )
-        assertEquals(TemperatureUnit.CELSIUS, client.configuredTemperatureUnit)
-    }
-
-    @Test
-    fun controllerFahrenheit_overridesSavedCelsius() = runBlocking {
-        val prefs = InMemoryAppPreferencesStore()
-        val remote = ScreenLogicRemoteTarget("AA-BB-CC", "pw")
-        val key = ControllerIdentity.opaqueKey(remote)!!
-        ControllerTempUnitStore.save(prefs, key, TemperatureUnit.CELSIUS)
-
-        val session = session(prefs)
-        session.connectWithFactory(remote) {
-            FakeSlReporting(TemperatureUnit.FAHRENHEIT)
-        }
-        assertEquals(TemperatureUnit.FAHRENHEIT, session.site.value!!.temperatureUnit)
-        assertEquals(TemperatureUnitSource.CONTROLLER, session.site.value!!.temperatureUnitSource)
-        // Preference corrected to match controller
-        assertEquals(TemperatureUnit.FAHRENHEIT, ControllerTempUnitStore.load(prefs, key))
-        session.close()
-    }
-
-    @Test
-    fun controllerCelsius_overridesSavedFahrenheit() = runBlocking {
-        val prefs = InMemoryAppPreferencesStore()
-        val remote = ScreenLogicRemoteTarget("DD-EE-FF", "pw")
-        val key = ControllerIdentity.opaqueKey(remote)!!
-        ControllerTempUnitStore.save(prefs, key, TemperatureUnit.FAHRENHEIT)
-
-        val session = session(prefs)
-        session.connectWithFactory(remote) {
-            FakeSlReporting(TemperatureUnit.CELSIUS)
-        }
-        assertEquals(TemperatureUnit.CELSIUS, session.site.value!!.temperatureUnit)
-        assertEquals(TemperatureUnitSource.CONTROLLER, session.site.value!!.temperatureUnitSource)
-        assertEquals(TemperatureUnit.CELSIUS, ControllerTempUnitStore.load(prefs, key))
-        session.close()
-    }
-
-    @Test
-    fun conflictingSavedPreference_isCorrectedInStorage() = runBlocking {
-        val prefs = InMemoryAppPreferencesStore()
-        val remote = ScreenLogicRemoteTarget("12-34-56", "x")
-        val key = ControllerIdentity.opaqueKey(remote)!!
-        prefs.putString(ControllerTempUnitStore.preferenceKey(key), "C")
-        assertEquals(TemperatureUnit.CELSIUS, ControllerTempUnitStore.load(prefs, key))
-
-        val session = session(prefs)
-        session.connectWithFactory(remote) { FakeSlReporting(TemperatureUnit.FAHRENHEIT) }
-        assertEquals("F", prefs.getString(ControllerTempUnitStore.preferenceKey(key)))
-        session.close()
-    }
-
-    @Test
-    fun validControllerUnit_survivesMalformedConfigRefresh() {
-        val client = ScreenLogicClient(
-            com.pentaircontrol.pool.data.GatewayInfo("t", "10.0.0.1", 80),
-            ""
-        )
-        client.applyControllerConfig(
-            ControllerConfigDecoder.buildFixture(listOf(502 to "Pool Light"), isCelsius = false)
-        )
-        assertEquals(TemperatureUnit.FAHRENHEIT, client.configuredTemperatureUnit)
-        // Malformed refresh
-        client.applyControllerConfig(ByteArray(4))
-        assertEquals(
-            "Malformed config must not erase learned unit",
-            TemperatureUnit.FAHRENHEIT,
-            client.configuredTemperatureUnit
-        )
-    }
-
-    @Test
-    fun malformedConfig_withSavedUnit_usesSavedFallback() = runBlocking {
-        val prefs = InMemoryAppPreferencesStore()
-        val remote = ScreenLogicRemoteTarget("77-77-77", "p")
-        val key = ControllerIdentity.opaqueKey(remote)!!
-        ControllerTempUnitStore.save(prefs, key, TemperatureUnit.CELSIUS)
-
-        val session = session(prefs)
-        session.connectWithFactory(remote) {
-            FakeSlReporting(null) // no controller unit
-        }
-        assertEquals(TemperatureUnit.CELSIUS, session.site.value!!.temperatureUnit)
-        assertEquals(
-            TemperatureUnitSource.SAVED_OR_SESSION,
-            session.site.value!!.temperatureUnitSource
-        )
-        session.close()
-    }
-
-    @Test
-    fun malformedConfig_withoutSavedUnit_remainsUnknown() = runBlocking {
-        val prefs = InMemoryAppPreferencesStore()
-        val remote = ScreenLogicRemoteTarget("88-88-88", "p")
-        val session = session(prefs)
-        session.connectWithFactory(remote) { FakeSlReporting(null) }
-        assertEquals(TemperatureUnit.UNKNOWN, session.site.value!!.temperatureUnit)
-        assertEquals(TemperatureUnitSource.UNKNOWN, session.site.value!!.temperatureUnitSource)
-        session.close()
-    }
-
-    @Test
-    fun forgetFallback_doesNotEraseControllerReportedUnit() = runBlocking {
-        val prefs = InMemoryAppPreferencesStore()
-        val remote = ScreenLogicRemoteTarget("55-55-55", "p")
-        val key = ControllerIdentity.opaqueKey(remote)!!
-        val session = session(prefs)
-        session.connectWithFactory(remote) { FakeSlReporting(TemperatureUnit.FAHRENHEIT) }
-        assertEquals(TemperatureUnit.FAHRENHEIT, session.site.value!!.temperatureUnit)
-        assertNotNull(ControllerTempUnitStore.load(prefs, key))
-
-        session.forgetSavedTemperatureUnit()
-        assertNull(ControllerTempUnitStore.load(prefs, key))
-        assertEquals(TemperatureUnit.FAHRENHEIT, session.site.value!!.temperatureUnit)
-        assertEquals(TemperatureUnitSource.CONTROLLER, session.site.value!!.temperatureUnitSource)
-        session.close()
-    }
-
-    @Test
-    fun simulator_unchanged_andNotPersisted() = runBlocking {
-        val prefs = InMemoryAppPreferencesStore()
-        val session = session(prefs)
-        session.connectWithFactory(SimulatorConnectionTarget("Demo")) {
-            SimulatorAdapter(SimulatorAdapter.Config(temperatureUnit = TemperatureUnit.CELSIUS))
-        }
-        assertEquals(TemperatureUnit.CELSIUS, session.site.value!!.temperatureUnit)
-        assertEquals(TemperatureUnitSource.ADAPTER, session.site.value!!.temperatureUnitSource)
-        assertTrue(prefs.snapshot().keys.none { it.contains("controller_temp_unit") })
-        session.close()
-    }
-
-    @Test
-    fun rawSecretsAbsentFromPreferences() = runBlocking {
-        val prefs = InMemoryAppPreferencesStore()
-        val code = "ZZ-YY-XX"
-        val password = "top-secret-password"
-        val remote = ScreenLogicRemoteTarget(code, password)
-        val session = session(prefs)
-        session.connectWithFactory(remote) { FakeSlReporting(TemperatureUnit.FAHRENHEIT) }
-        prefs.snapshot().forEach { (k, v) ->
-            assertFalse(k.contains(code, ignoreCase = true))
-            assertFalse(v.contains(code, ignoreCase = true))
-            assertFalse(v.contains(password))
-            assertFalse(k.contains(password))
-        }
-        session.close()
-    }
-
-    @Test
-    fun clientDisconnect_resetsLearnedUnit() {
-        val client = ScreenLogicClient(
-            com.pentaircontrol.pool.data.GatewayInfo("t", "127.0.0.1", 80),
-            ""
-        )
-        client.applyControllerConfig(
-            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), isCelsius = true)
-        )
-        assertEquals(TemperatureUnit.CELSIUS, client.configuredTemperatureUnit)
-        // Simulate discard: new client has no learned unit
-        val fresh = ScreenLogicClient(
-            com.pentaircontrol.pool.data.GatewayInfo("t", "127.0.0.1", 80),
-            ""
-        )
-        assertNull(fresh.configuredTemperatureUnit)
-    }
-
     private fun session(prefs: InMemoryAppPreferencesStore) = SiteSession(
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
         settings = prefs,
@@ -248,12 +55,289 @@ class ControllerTemperatureUnitAuthorityTest {
         pollIntervalMs = 60_000
     )
 
+    private fun client() = ScreenLogicClient(
+        com.pentaircontrol.pool.data.GatewayInfo("t", "127.0.0.1", 80),
+        ""
+    )
+
+    // ——— Client-level: strict unit decode & retention ———
+
+    @Test
+    fun structuredConfig_isCelsiusFalse_isFahrenheit() {
+        val c = client()
+        c.applyControllerConfig(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), isCelsius = false)
+        )
+        assertEquals(TemperatureUnit.FAHRENHEIT, c.configuredTemperatureUnit)
+    }
+
+    @Test
+    fun structuredConfig_isCelsiusTrue_isCelsius() {
+        val c = client()
+        c.applyControllerConfig(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), isCelsius = true)
+        )
+        assertEquals(TemperatureUnit.CELSIUS, c.configuredTemperatureUnit)
+    }
+
+    @Test
+    fun invalidUnitBytes_neverBecomeAuthoritative() {
+        listOf(2, 3, 100, 255).forEach { raw ->
+            val c = client()
+            c.applyControllerConfig(
+                ControllerConfigDecoder.buildFixture(
+                    listOf(500 to "Spa"),
+                    unitByteOverride = raw
+                )
+            )
+            assertNull("byte $raw must not set a unit", c.configuredTemperatureUnit)
+        }
+    }
+
+    @Test
+    fun validUnit_survivesLaterInvalidUnitByte() {
+        val c = client()
+        c.applyControllerConfig(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), isCelsius = true)
+        )
+        assertEquals(TemperatureUnit.CELSIUS, c.configuredTemperatureUnit)
+        // Later refresh delivers an invalid unit byte — learned unit must remain.
+        c.applyControllerConfig(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), unitByteOverride = 255)
+        )
+        assertEquals(TemperatureUnit.CELSIUS, c.configuredTemperatureUnit)
+    }
+
+    @Test
+    fun validControllerUnit_survivesMalformedConfigRefresh() {
+        val c = client()
+        c.applyControllerConfig(
+            ControllerConfigDecoder.buildFixture(
+                listOf(502 to "Pool Light"),
+                isCelsius = false,
+                controllerId = 8811L
+            )
+        )
+        assertEquals(TemperatureUnit.FAHRENHEIT, c.configuredTemperatureUnit)
+        assertEquals(8811L, c.controllerId)
+        c.applyControllerConfig(ByteArray(4)) // malformed
+        assertEquals(
+            "Malformed config must not erase learned unit",
+            TemperatureUnit.FAHRENHEIT,
+            c.configuredTemperatureUnit
+        )
+        assertEquals(
+            "Malformed config must not erase learned controller ID",
+            8811L,
+            c.controllerId
+        )
+    }
+
+    @Test
+    fun sentinelControllerIds_yieldNoPreferenceIdentity() {
+        assertNull(
+            com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicAdapter
+                .identityFromControllerId(0L)
+        )
+        assertNull(
+            com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicAdapter
+                .identityFromControllerId(0xFFFF_FFFFL)
+        )
+        assertNull(
+            com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicAdapter
+                .identityFromControllerId(null)
+        )
+        assertEquals(
+            "pentair.screenlogic:controller:4294967294",
+            com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicAdapter
+                .identityFromControllerId(4294967294L)
+        )
+    }
+
+    @Test
+    fun controllerId_learnedIndependently_ofInvalidUnitByte() {
+        val c = client()
+        c.applyControllerConfig(
+            ControllerConfigDecoder.buildFixture(
+                listOf(500 to "Spa"),
+                controllerId = 4294967294L,
+                unitByteOverride = 2
+            )
+        )
+        assertEquals(4294967294L, c.controllerId)
+        assertNull(c.configuredTemperatureUnit)
+        assertEquals(
+            "pentair.screenlogic:controller:4294967294",
+            "pentair.screenlogic:controller:${c.controllerId}"
+        )
+    }
+
+    @Test
+    fun clientDisconnect_resetsLearnedState() = runBlocking {
+        val c = client()
+        c.applyControllerConfig(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), isCelsius = true)
+        )
+        assertEquals(TemperatureUnit.CELSIUS, c.configuredTemperatureUnit)
+        assertEquals(1L, c.controllerId)
+        c.disconnect()
+        assertNull(c.configuredTemperatureUnit)
+        assertNull(c.controllerId)
+    }
+
+    // ——— Session-level: precedence without persistence ———
+
+    @Test
+    fun controllerFahrenheit_overridesSavedCelsius_withoutRewritingIt() = runBlocking {
+        val prefs = InMemoryAppPreferencesStore()
+        val identity = "pentair.screenlogic:controller:600"
+        ControllerTempUnitStore.save(prefs, identity, TemperatureUnit.CELSIUS)
+
+        val s = session(prefs)
+        s.connectWithFactory(ScreenLogicRemoteTarget("AA-BB-CC", "pw")) {
+            FakeSlReporting(TemperatureUnit.FAHRENHEIT, identity)
+        }
+        assertEquals(TemperatureUnit.FAHRENHEIT, s.site.value!!.temperatureUnit)
+        assertEquals(TemperatureUnitSource.CONTROLLER, s.site.value!!.temperatureUnitSource)
+        // The conflicting saved fallback is left alone — not rewritten, not deleted.
+        assertEquals(TemperatureUnit.CELSIUS, ControllerTempUnitStore.load(prefs, identity))
+        s.close()
+    }
+
+    @Test
+    fun controllerCelsius_overridesSavedFahrenheit_withoutRewritingIt() = runBlocking {
+        val prefs = InMemoryAppPreferencesStore()
+        val identity = "pentair.screenlogic:controller:601"
+        ControllerTempUnitStore.save(prefs, identity, TemperatureUnit.FAHRENHEIT)
+
+        val s = session(prefs)
+        s.connectWithFactory(ScreenLogicRemoteTarget("DD-EE-FF", "pw")) {
+            FakeSlReporting(TemperatureUnit.CELSIUS, identity)
+        }
+        assertEquals(TemperatureUnit.CELSIUS, s.site.value!!.temperatureUnit)
+        assertEquals(TemperatureUnitSource.CONTROLLER, s.site.value!!.temperatureUnitSource)
+        assertEquals(TemperatureUnit.FAHRENHEIT, ControllerTempUnitStore.load(prefs, identity))
+        s.close()
+    }
+
+    @Test
+    fun manualConfirm_cannotOverrideControllerReportedUnit() = runBlocking {
+        val prefs = InMemoryAppPreferencesStore()
+        val identity = "pentair.screenlogic:controller:602"
+        val s = session(prefs)
+        s.connectWithFactory(ScreenLogicRemoteTarget("AA-11-22", "pw")) {
+            FakeSlReporting(TemperatureUnit.FAHRENHEIT, identity)
+        }
+        val applied = s.confirmSessionTemperatureUnit(TemperatureUnit.CELSIUS)
+        assertFalse("rejected confirmation must report false, not success", applied)
+        assertEquals(TemperatureUnit.FAHRENHEIT, s.site.value!!.temperatureUnit)
+        assertEquals(TemperatureUnitSource.CONTROLLER, s.site.value!!.temperatureUnitSource)
+        // And nothing was persisted by the rejected confirmation.
+        assertNull(ControllerTempUnitStore.load(prefs, identity))
+        s.close()
+    }
+
+    @Test
+    fun acceptedConfirm_reportsTrue() = runBlocking {
+        val prefs = InMemoryAppPreferencesStore()
+        val s = session(prefs)
+        s.connectWithFactory(ScreenLogicRemoteTarget("AA-33-44", "pw")) {
+            FakeSlReporting(null, "pentair.screenlogic:controller:607")
+        }
+        assertTrue(s.confirmSessionTemperatureUnit(TemperatureUnit.CELSIUS))
+        s.close()
+    }
+
+    @Test
+    fun noControllerUnit_savedFallbackApplies() = runBlocking {
+        val prefs = InMemoryAppPreferencesStore()
+        val identity = "pentair.screenlogic:controller:603"
+        ControllerTempUnitStore.save(prefs, identity, TemperatureUnit.CELSIUS)
+
+        val s = session(prefs)
+        s.connectWithFactory(ScreenLogicRemoteTarget("77-77-77", "p")) {
+            FakeSlReporting(null, identity)
+        }
+        assertEquals(TemperatureUnit.CELSIUS, s.site.value!!.temperatureUnit)
+        assertEquals(
+            TemperatureUnitSource.SAVED_OR_SESSION,
+            s.site.value!!.temperatureUnitSource
+        )
+        s.close()
+    }
+
+    @Test
+    fun noControllerUnit_noSavedFallback_remainsUnknown() = runBlocking {
+        val prefs = InMemoryAppPreferencesStore()
+        val s = session(prefs)
+        s.connectWithFactory(ScreenLogicRemoteTarget("88-88-88", "p")) {
+            FakeSlReporting(null, "pentair.screenlogic:controller:604")
+        }
+        assertEquals(TemperatureUnit.UNKNOWN, s.site.value!!.temperatureUnit)
+        assertEquals(TemperatureUnitSource.UNKNOWN, s.site.value!!.temperatureUnitSource)
+        s.close()
+    }
+
+    @Test
+    fun forgetFallback_doesNotEraseControllerReportedUnit() = runBlocking {
+        val prefs = InMemoryAppPreferencesStore()
+        val identity = "pentair.screenlogic:controller:605"
+        ControllerTempUnitStore.save(prefs, identity, TemperatureUnit.CELSIUS)
+
+        val s = session(prefs)
+        s.connectWithFactory(ScreenLogicRemoteTarget("55-55-55", "p")) {
+            FakeSlReporting(TemperatureUnit.FAHRENHEIT, identity)
+        }
+        assertTrue(s.hasSavedTemperatureUnitForActiveController())
+
+        s.forgetSavedTemperatureUnit()
+        assertNull(ControllerTempUnitStore.load(prefs, identity))
+        assertFalse(s.hasSavedTemperatureUnitForActiveController())
+        assertEquals(TemperatureUnit.FAHRENHEIT, s.site.value!!.temperatureUnit)
+        assertEquals(TemperatureUnitSource.CONTROLLER, s.site.value!!.temperatureUnitSource)
+        s.close()
+    }
+
+    @Test
+    fun simulator_adapterAuthoritative_andNotPersisted() = runBlocking {
+        val prefs = InMemoryAppPreferencesStore()
+        val s = session(prefs)
+        s.connectWithFactory(SimulatorConnectionTarget("Demo")) {
+            SimulatorAdapter(SimulatorAdapter.Config(temperatureUnit = TemperatureUnit.CELSIUS))
+        }
+        assertEquals(TemperatureUnit.CELSIUS, s.site.value!!.temperatureUnit)
+        assertEquals(TemperatureUnitSource.ADAPTER, s.site.value!!.temperatureUnitSource)
+        assertTrue(prefs.snapshot().keys.none { it.contains("controller_temp_unit") })
+        s.close()
+    }
+
+    @Test
+    fun rawSecretsAbsentFromPreferences() = runBlocking {
+        val prefs = InMemoryAppPreferencesStore()
+        val code = "ZZ-YY-XX"
+        val password = "top-secret-password"
+        val s = session(prefs)
+        s.connectWithFactory(ScreenLogicRemoteTarget(code, password)) {
+            FakeSlReporting(null, "pentair.screenlogic:controller:606")
+        }
+        s.confirmSessionTemperatureUnit(TemperatureUnit.FAHRENHEIT)
+        prefs.snapshot().forEach { (k, v) ->
+            assertFalse(k.contains(code, ignoreCase = true))
+            assertFalse(v.contains(code, ignoreCase = true))
+            assertFalse(v.contains(password))
+            assertFalse(k.contains(password))
+        }
+        s.close()
+    }
+
     /**
-     * Fake ScreenLogic-shaped adapter that can report a controller unit without network.
+     * Fake ScreenLogic-shaped adapter that can report a controller unit and a
+     * controller-reported identity without any network.
      */
     private class FakeSlReporting(
-        private val controllerUnit: TemperatureUnit?
-    ) : PoolSystemAdapter {
+        private val controllerUnit: TemperatureUnit?,
+        private val identity: String? = null
+    ) : PoolSystemAdapter, ControllerPreferenceIdentityProvider {
         override val adapterId = "pentair.screenlogic"
         override val displayName = "fake-sl"
         private val _c = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
@@ -261,23 +345,12 @@ class ControllerTemperatureUnitAuthorityTest {
         private val _s = MutableStateFlow<SiteSnapshot?>(null)
         override val snapshot: StateFlow<SiteSnapshot?> = _s.asStateFlow()
         override val capabilities: Set<Capability> = emptySet()
-        private var fallback = TemperatureUnit.UNKNOWN
 
-        fun setFallbackTemperatureUnit(unit: TemperatureUnit) {
-            fallback = unit
-            rebuild()
-        }
-
-        fun clearFallbackTemperatureUnit() = setFallbackTemperatureUnit(TemperatureUnit.UNKNOWN)
-
-        fun controllerReportedTemperatureUnit(): TemperatureUnit? = controllerUnit
-
-        fun confirmTemperatureUnit(unit: TemperatureUnit) = setFallbackTemperatureUnit(unit)
+        override fun controllerPreferenceIdentity(): String? = identity
 
         private fun rebuild() {
             val (unit, source) = when {
                 controllerUnit != null -> controllerUnit to TemperatureUnitSource.CONTROLLER
-                fallback != TemperatureUnit.UNKNOWN -> fallback to TemperatureUnitSource.SAVED_OR_SESSION
                 else -> TemperatureUnit.UNKNOWN to TemperatureUnitSource.UNKNOWN
             }
             _s.value = SiteSnapshot(

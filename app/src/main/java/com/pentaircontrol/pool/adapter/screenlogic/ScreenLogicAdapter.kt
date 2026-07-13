@@ -4,6 +4,7 @@ import com.pentaircontrol.pool.domain.AdapterConnectionTarget
 import com.pentaircontrol.pool.domain.Capability
 import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.ConnectionStatus
+import com.pentaircontrol.pool.domain.ControllerPreferenceIdentityProvider
 import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.DomainCommand
 import com.pentaircontrol.pool.domain.DomainCommandKind
@@ -30,8 +31,12 @@ import kotlinx.coroutines.sync.withLock
  * 3. [TemperatureUnit.UNKNOWN]
  *
  * Saved/manual fallbacks never override a valid controller-reported unit.
+ *
+ * Preference identity comes only from the controller-reported CTRLCONFIG ID
+ * (see [controllerPreferenceIdentity]) — never from system codes, passwords,
+ * addresses, ports, or targets.
  */
-class ScreenLogicAdapter : PoolSystemAdapter {
+class ScreenLogicAdapter : PoolSystemAdapter, ControllerPreferenceIdentityProvider {
     override val adapterId: String = ScreenLogicIds.ADAPTER_ID
     override val displayName: String = "Pentair ScreenLogic"
 
@@ -66,6 +71,21 @@ class ScreenLogicAdapter : PoolSystemAdapter {
     /** Controller-reported unit for the active client, if known. */
     fun controllerReportedTemperatureUnit(): TemperatureUnit? =
         client?.configuredTemperatureUnit
+
+    /**
+     * Stable per-controller preference identity from the controller-reported
+     * CTRLCONFIG ID (unsigned decimal). Identical for local and remote
+     * connections to the same controller; unaffected by DHCP address changes or
+     * system-code edits. Null until the controller reports its ID — callers must
+     * then keep preferences session-only.
+     *
+     * Sentinel values (0 and 0xFFFFFFFF) are treated as untrustworthy — some
+     * firmware reports placeholder IDs, and a shared placeholder would let one
+     * controller's saved preference bleed onto another. Those sessions stay
+     * session-only.
+     */
+    override fun controllerPreferenceIdentity(): String? =
+        identityFromControllerId(client?.controllerId)
 
     /**
      * Set fallback unit used only when the controller has not reported a scale.
@@ -281,5 +301,15 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         } catch (_: Exception) {
         }
         client = null
+    }
+
+    companion object {
+        /**
+         * Identity derivation from a controller-reported ID. Sentinel/placeholder
+         * IDs (0, 0xFFFFFFFF) yield null so those sessions remain session-only.
+         */
+        internal fun identityFromControllerId(id: Long?): String? =
+            id?.takeIf { it != 0L && it != 0xFFFF_FFFFL }
+                ?.let { "pentair.screenlogic:controller:$it" }
     }
 }

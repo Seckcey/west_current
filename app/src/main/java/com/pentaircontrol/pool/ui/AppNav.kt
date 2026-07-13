@@ -110,6 +110,8 @@ fun PoolApp(
     onCancelElevatedHeat: () -> Unit,
     onConfirmTemperatureUnit: (TemperatureUnit) -> Unit,
     onForgetSavedTemperatureUnit: () -> Unit = {},
+    savedTemperatureUnit: TemperatureUnit? = null,
+    canRememberTemperatureUnit: Boolean = true,
     canRetryConnection: Boolean = false,
     onRetryConnection: () -> Unit = {},
     onClearStatusMessage: (String?) -> Unit
@@ -287,7 +289,8 @@ fun PoolApp(
                             pendingBodyIds = pendingBodyIds,
                             onSetPoint = onSetPoint,
                             onHeatMode = onHeatMode,
-                            onConfirmUnit = onConfirmTemperatureUnit
+                            onConfirmUnit = onConfirmTemperatureUnit,
+                            canRememberUnit = canRememberTemperatureUnit
                         )
                         TAB_LIGHTS -> LightsScreen(
                             site = snapshot,
@@ -305,6 +308,8 @@ fun PoolApp(
                             onDisconnect = onDisconnect,
                             onConfirmUnit = onConfirmTemperatureUnit,
                             onForgetSavedUnit = onForgetSavedTemperatureUnit,
+                            savedUnit = savedTemperatureUnit,
+                            canRememberUnit = canRememberTemperatureUnit,
                             receipts = commandReceipts
                         )
                     }

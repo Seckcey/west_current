@@ -70,7 +70,8 @@ fun HeatScreen(
     pendingBodyIds: Set<BodyId>,
     onSetPoint: (BodyId, Temperature) -> Unit,
     onHeatMode: (BodyId, HeatMode) -> Unit,
-    onConfirmUnit: (TemperatureUnit) -> Unit
+    onConfirmUnit: (TemperatureUnit) -> Unit,
+    canRememberUnit: Boolean = true
 ) {
     val heatBodies = site.bodies.filter {
         it.supportsHeat && it.id in site.capabilities.heatCapableBodies
@@ -95,7 +96,7 @@ fun HeatScreen(
         }
 
         if (!unitKnown) {
-            TemperatureUnitCard(onConfirmUnit)
+            TemperatureUnitCard(onConfirmUnit, canRemember = canRememberUnit)
         }
 
         if (heatBodies.isEmpty()) {
@@ -120,9 +121,16 @@ fun HeatScreen(
     }
 }
 
-/** Friendly session unit confirmation — never framed as a technical fault. */
+/**
+ * Friendly session unit confirmation — never framed as a technical fault.
+ * [canRemember] is false when the controller hasn't provided an identity, in
+ * which case the choice is honest about applying to this session only.
+ */
 @Composable
-fun TemperatureUnitCard(onConfirmUnit: (TemperatureUnit) -> Unit) {
+fun TemperatureUnitCard(
+    onConfirmUnit: (TemperatureUnit) -> Unit,
+    canRemember: Boolean = true
+) {
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -146,6 +154,16 @@ fun TemperatureUnitCard(onConfirmUnit: (TemperatureUnit) -> Unit) {
                     modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
                 ) { Text("Celsius (°C)") }
             }
+            Text(
+                if (canRemember) {
+                    "WestCurrent remembers your choice for this pool controller only."
+                } else {
+                    "This controller didn't provide an ID, so your choice applies to " +
+                        "this session only and will be asked again next time."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

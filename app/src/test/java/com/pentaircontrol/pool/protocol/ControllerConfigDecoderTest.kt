@@ -144,4 +144,97 @@ class ControllerConfigDecoderTest {
         val ids = ControllerConfigDecoder.decode(fixture).circuitNamesById.keys
         assertEquals(setOf(505, 506), ids)
     }
+
+    // ——— Phase 1.5.1: strict Celsius flag ———
+
+    @Test
+    fun unitByteZero_isFahrenheit() {
+        val r = ControllerConfigDecoder.decode(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), unitByteOverride = 0)
+        )
+        assertEquals(false, r.isCelsius)
+    }
+
+    @Test
+    fun unitByteOne_isCelsius() {
+        val r = ControllerConfigDecoder.decode(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), unitByteOverride = 1)
+        )
+        assertEquals(true, r.isCelsius)
+    }
+
+    @Test
+    fun unitByteTwo_isUnknown_notCelsius() {
+        val r = ControllerConfigDecoder.decode(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), unitByteOverride = 2)
+        )
+        assertNull("byte 2 must not be treated as Celsius", r.isCelsius)
+        // The rest of the structured payload still decodes.
+        assertEquals("Spa", r.circuitNamesById[500])
+    }
+
+    @Test
+    fun unitByte255_isUnknown_notCelsius() {
+        val r = ControllerConfigDecoder.decode(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), unitByteOverride = 255)
+        )
+        assertNull("byte 255 must not be treated as Celsius", r.isCelsius)
+    }
+
+    @Test
+    fun truncatedHeader_yieldsNoUnitAndNoControllerId() {
+        val truncated = ControllerConfigDecoder.buildFixture(listOf(500 to "Spa")).copyOf(7)
+        val r = ControllerConfigDecoder.decode(truncated)
+        assertNull(r.isCelsius)
+        assertNull(r.controllerId)
+        assertTrue(r.circuitNamesById.isEmpty())
+    }
+
+    @Test
+    fun plausibleLengthRandomPayload_decodesConservatively() {
+        // Deterministic pseudo-random garbage of a plausible CTRLCONFIG size.
+        val random = java.util.Random(424242L)
+        val payload = ByteArray(96).also { random.nextBytes(it) }
+        val r = ControllerConfigDecoder.decode(payload) // must not throw
+        assertNull("random payload must not produce an authoritative unit", r.isCelsius)
+        assertNull("random payload must not produce a controller ID", r.controllerId)
+        assertTrue(r.circuitNamesById.isEmpty())
+    }
+
+    // ——— Phase 1.5.1: unsigned controller ID ———
+
+    @Test
+    fun controllerId_decodesAsUnsigned32Bit() {
+        // 0xFFFFFFFE would be -2 as a signed int — must render as 4294967294.
+        val r = ControllerConfigDecoder.decode(
+            ControllerConfigDecoder.buildFixture(
+                listOf(500 to "Spa"),
+                controllerId = 4294967294L
+            )
+        )
+        assertEquals(4294967294L, r.controllerId)
+        assertTrue("identity must never be negative", r.controllerId!! >= 0)
+        assertEquals("4294967294", r.controllerId.toString())
+    }
+
+    @Test
+    fun controllerId_smallValueRoundTrips() {
+        val r = ControllerConfigDecoder.decode(
+            ControllerConfigDecoder.buildFixture(listOf(500 to "Spa"), controllerId = 12345L)
+        )
+        assertEquals(12345L, r.controllerId)
+    }
+
+    @Test
+    fun validControllerId_withUnknownUnitByte() {
+        val r = ControllerConfigDecoder.decode(
+            ControllerConfigDecoder.buildFixture(
+                listOf(500 to "Spa"),
+                controllerId = 777L,
+                unitByteOverride = 2
+            )
+        )
+        assertEquals(777L, r.controllerId)
+        assertNull(r.isCelsius)
+    }
 }

@@ -79,6 +79,14 @@ class PoolViewModel(
     val canRetryConnection: StateFlow<Boolean> = session.canRetryConnection
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
+    /** True when unit confirmations can be remembered (controller reported an identity). */
+    val canRememberTemperatureUnit: StateFlow<Boolean> = session.canRememberTemperatureUnit
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    /** Manually saved temperature fallback for the active controller, or null. */
+    val savedTemperatureUnit: StateFlow<TemperatureUnit?> = session.savedTemperatureUnit
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage
 
@@ -121,12 +129,22 @@ class PoolViewModel(
     }
 
     fun confirmTemperatureUnit(unit: TemperatureUnit) {
-        session.confirmSessionTemperatureUnit(unit)
-        _statusMessage.value = "Temperature unit set to ${when (unit) {
+        val applied = session.confirmSessionTemperatureUnit(unit)
+        val symbol = when (unit) {
             TemperatureUnit.FAHRENHEIT -> "°F"
             TemperatureUnit.CELSIUS -> "°C"
             TemperatureUnit.UNKNOWN -> "unknown"
-        }} for this controller"
+        }
+        // Honest: never announce success for a rejected confirmation, and only
+        // claim "remembered" when the controller reported an identity.
+        _statusMessage.value = when {
+            !applied ->
+                "Your pool controller already reports its temperature scale — nothing changed"
+            session.canRememberTemperatureUnitForActiveController() ->
+                "Temperature unit set to $symbol for this controller"
+            else ->
+                "Temperature unit set to $symbol for this session"
+        }
     }
 
     /** Forget saved temperature scale for the connected controller only. */

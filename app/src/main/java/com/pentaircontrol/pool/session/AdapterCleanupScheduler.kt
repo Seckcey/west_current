@@ -54,7 +54,15 @@ class AdapterCleanupScheduler(
     /** Wait for all currently scheduled cleanups (tests). */
     suspend fun awaitIdle() {
         while (true) {
-            val snapshot = activeJobs.toList()
+            // Iterate the concurrent set directly: its weakly consistent iterator
+            // tolerates entries completing mid-iteration. (Kotlin's toList() takes a
+            // size-1 fast path — listOf(iterator().next()) — that throws
+            // NoSuchElementException when the last job is removed between the size
+            // check and next().)
+            val snapshot = mutableListOf<Job>()
+            for (job in activeJobs) {
+                snapshot.add(job)
+            }
             if (snapshot.isEmpty()) return
             snapshot.forEach { it.join() }
         }

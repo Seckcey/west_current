@@ -54,6 +54,8 @@ class MainActivity : ComponentActivity() {
                     val statusMessage by vm.statusMessage.collectAsStateWithLifecycle()
                     val pendingHeat by vm.pendingHeatConfirmation.collectAsStateWithLifecycle()
                     val canRetry by vm.canRetryConnection.collectAsStateWithLifecycle()
+                    val canRememberUnit by vm.canRememberTemperatureUnit.collectAsStateWithLifecycle()
+                    val savedUnit by vm.savedTemperatureUnit.collectAsStateWithLifecycle()
 
                     PoolApp(
                         connection = connection,
@@ -80,6 +82,8 @@ class MainActivity : ComponentActivity() {
                         onCancelElevatedHeat = vm::cancelElevatedHeat,
                         onConfirmTemperatureUnit = vm::confirmTemperatureUnit,
                         onForgetSavedTemperatureUnit = vm::forgetSavedTemperatureUnit,
+                        savedTemperatureUnit = savedUnit,
+                        canRememberTemperatureUnit = canRememberUnit,
                         canRetryConnection = canRetry,
                         onRetryConnection = vm::retryConnection,
                         onClearStatusMessage = vm::clearStatusMessage

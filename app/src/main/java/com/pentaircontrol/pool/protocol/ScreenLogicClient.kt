@@ -52,6 +52,17 @@ class ScreenLogicClient(
     val configuredTemperatureUnit: TemperatureUnit?
         get() = learnedConfiguredUnit.get()
 
+    /**
+     * Controller-reported identity (unsigned 32-bit) from the last successfully decoded
+     * CTRLCONFIG header. Retained for the client lifetime; a later malformed refresh
+     * does not clear it. Reset when this client instance disconnects.
+     */
+    private val learnedControllerId = AtomicReference<Long?>(null)
+
+    /** Controller-reported unsigned identity, or null when not (yet) decoded. */
+    val controllerId: Long?
+        get() = learnedControllerId.get()
+
     @Volatile
     var isConnected: Boolean = false
         private set
@@ -141,6 +152,7 @@ class ScreenLogicClient(
     private fun disconnectInternal() {
         isConnected = false
         learnedConfiguredUnit.set(null)
+        learnedControllerId.set(null)
         circuitNames.clear()
         try {
             input?.close()
@@ -212,6 +224,9 @@ class ScreenLogicClient(
                 if (isC) TemperatureUnit.CELSIUS else TemperatureUnit.FAHRENHEIT
             )
         }
+        // Identity and unit are learned independently: a payload with a valid header but
+        // an invalid unit byte still yields a usable controller ID.
+        decoded.controllerId?.let { learnedControllerId.set(it) }
     }
 
     suspend fun setCircuitState(circuitId: Int, on: Boolean) = withContext(Dispatchers.IO) {

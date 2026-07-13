@@ -65,8 +65,13 @@ fun SettingsScreen(
     onDisconnect: () -> Unit,
     onConfirmUnit: (TemperatureUnit) -> Unit,
     onForgetSavedUnit: () -> Unit = {},
+    /** The manually saved fallback for the active controller, or null when none exists. */
+    savedUnit: TemperatureUnit? = null,
+    /** True when confirmations can be remembered (controller reported an identity). */
+    canRememberUnit: Boolean = true,
     receipts: List<CommandReceipt>
 ) {
+    val hasSavedUnit = savedUnit != null
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -129,18 +134,21 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 4.dp)
                     )
-                    TextButton(
-                        onClick = onForgetSavedUnit,
-                        modifier = Modifier.padding(top = 8.dp)
-                    ) {
-                        Text("Forget saved temperature scale")
+                    // Only offer Forget when a remembered fallback actually exists.
+                    if (hasSavedUnit) {
+                        TextButton(
+                            onClick = onForgetSavedUnit,
+                            modifier = Modifier.padding(top = 8.dp)
+                        ) {
+                            Text("Forget saved temperature scale")
+                        }
+                        Text(
+                            "Removes only a remembered fallback for this controller. " +
+                                "The scale reported by the equipment stays in use.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    Text(
-                        "Removes only a remembered fallback for this controller. " +
-                            "The scale reported by the equipment stays in use.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
                 site.temperatureUnitSource == TemperatureUnitSource.ADAPTER &&
                     site.temperatureUnit != TemperatureUnit.UNKNOWN -> {
@@ -154,13 +162,19 @@ fun SettingsScreen(
                 }
                 site.temperatureUnit == TemperatureUnit.UNKNOWN -> {
                     Text(
-                        "Confirm °F or °C for this controller. WestCurrent saves your choice " +
-                            "for this pool only (not your system code or password).",
+                        if (canRememberUnit) {
+                            "Confirm °F or °C for this controller. WestCurrent saves your " +
+                                "choice for this pool only (not your system code or password)."
+                        } else {
+                            "Confirm °F or °C to use for now. This controller didn't provide " +
+                                "an ID, so the choice can't be remembered for it and applies " +
+                                "to this session only."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 8.dp)
                     )
-                    TemperatureUnitCard(onConfirmUnit)
+                    TemperatureUnitCard(onConfirmUnit, canRemember = canRememberUnit)
                 }
                 else -> {
                     // Saved / session fallback
@@ -172,7 +186,16 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        "Remembered for this controller.",
+                        when {
+                            // Only claim "remembered" when the stored value IS the shown one.
+                            savedUnit == site.temperatureUnit -> "Remembered for this controller."
+                            hasSavedUnit ->
+                                "Confirmed for this session only. ${
+                                    if (savedUnit == TemperatureUnit.CELSIUS) "Celsius (°C)"
+                                    else "Fahrenheit (°F)"
+                                } is what's remembered for this controller."
+                            else -> "Confirmed for this session only."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 4.dp)
@@ -182,19 +205,22 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelLarge,
                         modifier = Modifier.padding(top = 10.dp, bottom = 4.dp)
                     )
-                    TemperatureUnitCard(onConfirmUnit)
-                    TextButton(
-                        onClick = onForgetSavedUnit,
-                        modifier = Modifier.padding(top = 4.dp)
-                    ) {
-                        Text("Forget saved temperature scale")
+                    TemperatureUnitCard(onConfirmUnit, canRemember = canRememberUnit)
+                    // Only offer Forget when a remembered fallback actually exists.
+                    if (hasSavedUnit) {
+                        TextButton(
+                            onClick = onForgetSavedUnit,
+                            modifier = Modifier.padding(top = 4.dp)
+                        ) {
+                            Text("Forget saved temperature scale")
+                        }
+                        Text(
+                            "Removes only this controller's saved scale. " +
+                                "You will be asked again next time unless the controller reports one.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    Text(
-                        "Removes only this controller's saved scale. " +
-                            "You will be asked again next time unless the controller reports one.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
         }

@@ -20,6 +20,8 @@ class AndroidAppPreferencesStore(context: Context) : AppPreferencesStore {
 
     init {
         clearSensitiveConnectionKeys()
+        // Idempotent: purge legacy target-derived temperature-unit keys (Phase 1.5.1).
+        migrateLegacyControllerTempUnitKeys()
     }
 
     override fun getString(key: String): String? = prefs.getString(key, null)
@@ -32,6 +34,15 @@ class AndroidAppPreferencesStore(context: Context) : AppPreferencesStore {
 
     override fun remove(key: String) {
         prefs.edit().remove(key).apply()
+    }
+
+    override fun removeByPrefix(prefix: String) {
+        if (prefix.length < AppPreferencesStore.MIN_REMOVE_PREFIX_LENGTH) return
+        val matching = prefs.all.keys.filter { it.startsWith(prefix) }
+        if (matching.isEmpty()) return
+        prefs.edit().apply {
+            matching.forEach { remove(it) }
+        }.apply()
     }
 }
 

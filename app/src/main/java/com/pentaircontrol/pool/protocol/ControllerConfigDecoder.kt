@@ -38,13 +38,24 @@ object ControllerConfigDecoder {
 
     data class Result(
         val circuitNamesById: Map<Int, String>,
-        /** Protocol reports unit when present; callers may still require user confirmation. */
+        /**
+         * Controller-reported temperature scale. Strictly validated:
+         * wire byte 0 → false (Fahrenheit), 1 → true (Celsius), anything else → null
+         * (unknown — never treated as authoritative).
+         */
         val isCelsius: Boolean?,
         val circuitCount: Int,
-        val colorNames: List<String>
+        val colorNames: List<String>,
+        /**
+         * Controller-reported identity from the CTRLCONFIG header, as an **unsigned**
+         * 32-bit value (0..4294967295). Null when the payload failed structured decode.
+         * This — never a credential, address, or connection target — is the only
+         * permissible source material for persistent per-controller preference keys.
+         */
+        val controllerId: Long? = null
     ) {
         companion object {
-            val EMPTY = Result(emptyMap(), null, 0, emptyList())
+            val EMPTY = Result(emptyMap(), null, 0, emptyList(), controllerId = null)
         }
     }
 
@@ -97,7 +108,9 @@ object ControllerConfigDecoder {
 
     private fun decodeStrict(payload: ByteArray): Result {
         val r = SlMessage.Reader(payload)
-        r.readUInt32() // controllerId
+        // Unsigned 32-bit controller identity: mask so a high bit can never produce an
+        // unstable negative rendering ("-2" vs "4294967294").
+        val controllerId = r.readInt32().toLong() and 0xFFFF_FFFFL
         // Two body min/max setpoint pairs
         repeat(2) {
             r.readUInt8()
@@ -154,9 +167,16 @@ object ControllerConfigDecoder {
 
         return Result(
             circuitNamesById = names,
-            isCelsius = isCelsiusByte != 0,
+            // Conservative: only exact 0/1 are trusted. Any other byte means the
+            // field is not understood and must not become authoritative Celsius.
+            isCelsius = when (isCelsiusByte) {
+                0 -> false
+                1 -> true
+                else -> null
+            },
             circuitCount = circuitCount,
-            colorNames = colorNames
+            colorNames = colorNames,
+            controllerId = controllerId
         )
     }
 
@@ -174,16 +194,22 @@ object ControllerConfigDecoder {
      * Build a minimal CTRLCONFIG-style payload for unit tests.
      * [circuits] are ordered (id, name) records.
      * [colors] are color-table names that must not become circuit labels.
+     * [controllerId] is written as an unsigned 32-bit header value.
+     * [unitByteOverride] writes a raw isCelsius wire byte (e.g. 2, 255) for
+     * invalid-flag tests; when null, [isCelsius] chooses 0 or 1.
      */
     fun buildFixture(
         circuits: List<Pair<Int, String>>,
         colors: List<String> = emptyList(),
-        isCelsius: Boolean = false
+        isCelsius: Boolean = false,
+        controllerId: Long = 1L,
+        unitByteOverride: Int? = null
     ): ByteArray {
         val parts = ArrayList<ByteArray>()
-        parts += packU32(1) // controllerId
+        parts += packU32((controllerId and 0xFFFF_FFFFL).toInt()) // controllerId (unsigned wire value)
         parts += byteArrayOf(40, 104, 40, 104) // min/max ×2
-        parts += byteArrayOf(if (isCelsius) 1 else 0, 0, 0, 0) // unit + types + data
+        val unitByte = (unitByteOverride ?: if (isCelsius) 1 else 0) and 0xFF
+        parts += byteArrayOf(unitByte.toByte(), 0, 0, 0) // unit + types + data
         parts += packU32(0) // equipment flags
         parts += SlMessage.encodeSlString("Circuit")
         parts += packU32(circuits.size)
