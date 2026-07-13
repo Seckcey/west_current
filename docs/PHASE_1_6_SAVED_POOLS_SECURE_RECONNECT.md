@@ -134,6 +134,10 @@ caller IVs). Envelope pack/parse is platform-neutral and shared.
 Physical failure before this fix: remote connect succeeded with Save enabled, but the
 app showed “Connected, but the pool could not be saved securely on this phone.”
 
+**Physical retest (2026-07-13):** After commit `4d463e6`, Frankie confirmed on a real
+Android phone that secure save of a remote pool **succeeded** (Keystore-generated IV
+path). See §16 for passed vs pending detail.
+
 ---
 
 ## 5. Secure storage path
@@ -306,7 +310,49 @@ Existing Phase 1.x tests remain green.
 
 ## 16. Physical verification checklist (Frankie)
 
-Deferred until 1.6.1 passes review. APK: `%TEMP%\westcurrent-app-build\outputs\apk\debug\app-debug.apk`
+APK used for validation: `%TEMP%\westcurrent-app-build\outputs\apk\debug\app-debug.apk`  
+**Physically tested code commit:** `4d463e6bb59e3e3032c1b792b6d6330c69795e62`
+
+### 16.1 Physical validation log — 2026-07-13 (partial pass)
+
+Frankie installed the debug APK built from `4d463e6` on his real Android phone and
+exercised remote ScreenLogic connect + secure save against a real controller.
+
+#### Passed (explicitly confirmed)
+
+| Check | Result |
+|-------|--------|
+| Remote ScreenLogic connection | Succeeded |
+| “Save this pool on this phone” enabled | Yes |
+| “Remember password securely” | Left **off** for this first pass |
+| Android Keystore key creation | Succeeded (implied by vault write) |
+| Keystore-generated AES-GCM encryption IV | Succeeded (secure save completed) |
+| Encrypted vault write | Succeeded |
+| Prior error *“Connected, but the pool could not be saved securely on this phone”* | **Did not appear** |
+| Saved remote pool created on the phone | Succeeded |
+| Plaintext or software-encryption fallback | **Not used** (fail-closed Keystore path only) |
+| Pool / spa / jets / light / heat / temperature or other equipment commands | **None sent** |
+
+The Keystore-generated-IV correction therefore **passed real-device validation** for the
+secure-save path only.
+
+#### Still pending (not marked complete)
+
+Do **not** treat these as passed unless confirmed separately:
+
+- Force-stop and reopen persistence  
+- Recent Pools after restart  
+- Password-only reconnect  
+- Remembered-password reconnect  
+- Rename persistence  
+- Forget-password behavior  
+- Removal persistence  
+- Local Wi-Fi connection and DHCP / “Find on Wi-Fi” recovery  
+- Full Android instrumentation suite on device/emulator  
+- Remaining pre-merge correctness cleanup  
+
+**Status:** Physical validation is **partially passed**, not fully complete.  
+PR #3 remains **draft and unmerged**.
 
 ---
 
