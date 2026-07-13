@@ -55,6 +55,10 @@ import com.pentaircontrol.pool.domain.LightTargetId
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
+import com.pentaircontrol.pool.savedpools.ConnectSaveOptions
+import com.pentaircontrol.pool.savedpools.SavedPoolId
+import com.pentaircontrol.pool.savedpools.SavedPoolPasswordPrompt
+import com.pentaircontrol.pool.savedpools.SavedPoolsListState
 import com.pentaircontrol.pool.session.SiteSession
 import com.pentaircontrol.pool.ui.components.StatusBanner
 import com.pentaircontrol.pool.ui.components.statusToneColor
@@ -97,9 +101,9 @@ fun PoolApp(
     appearance: AppearanceMode,
     onAppearanceSelected: (AppearanceMode) -> Unit,
     onDiscover: () -> Unit,
-    onConnect: (DiscoveredGateway, String) -> Unit,
-    onManualConnect: (String, Int, String) -> Unit,
-    onRemoteConnect: (systemCode: String, password: String) -> Unit,
+    onConnect: (DiscoveredGateway, String, ConnectSaveOptions) -> Unit,
+    onManualConnect: (String, Int, String, ConnectSaveOptions) -> Unit,
+    onRemoteConnect: (systemCode: String, password: String, ConnectSaveOptions) -> Unit,
     onSimulator: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleCircuit: (CircuitId, Boolean) -> Unit,
@@ -114,7 +118,19 @@ fun PoolApp(
     canRememberTemperatureUnit: Boolean = true,
     canRetryConnection: Boolean = false,
     onRetryConnection: () -> Unit = {},
-    onClearStatusMessage: (String?) -> Unit
+    onClearStatusMessage: (String?) -> Unit,
+    savedPoolsState: SavedPoolsListState = SavedPoolsListState.Available(emptyList()),
+    passwordPrompt: SavedPoolPasswordPrompt? = null,
+    onConnectSavedPool: (SavedPoolId) -> Unit = {},
+    onSubmitSavedPassword: (SavedPoolId, String, Boolean) -> Unit = { _, _, _ -> },
+    onDismissPasswordPrompt: () -> Unit = {},
+    onRenameSavedPool: (SavedPoolId, String) -> Unit = { _, _ -> },
+    onDeleteSavedPool: (SavedPoolId) -> Unit = {},
+    onSaveCurrentPool: () -> Unit = {},
+    onMarkPreferredSavedPool: (SavedPoolId) -> Unit = {},
+    onRetryVault: () -> Unit = {},
+    onResetVault: () -> Unit = {},
+    vaultDiagnostics: String? = null
 ) {
     val showMainShell = connection.isLiveConnected ||
         connection is ConnectionStatus.StaleOrDegraded ||
@@ -141,7 +157,16 @@ fun PoolApp(
             onConnect = onConnect,
             onManualConnect = onManualConnect,
             onRemoteConnect = onRemoteConnect,
-            onSimulator = onSimulator
+            onSimulator = onSimulator,
+            savedPoolsState = savedPoolsState,
+            passwordPrompt = passwordPrompt,
+            onConnectSavedPool = onConnectSavedPool,
+            onSubmitSavedPassword = onSubmitSavedPassword,
+            onDismissPasswordPrompt = onDismissPasswordPrompt,
+            onRenameSavedPool = onRenameSavedPool,
+            onDeleteSavedPool = onDeleteSavedPool,
+            onRetryVault = onRetryVault,
+            onResetVault = onResetVault
         )
         return
     }
@@ -310,7 +335,14 @@ fun PoolApp(
                             onForgetSavedUnit = onForgetSavedTemperatureUnit,
                             savedUnit = savedTemperatureUnit,
                             canRememberUnit = canRememberTemperatureUnit,
-                            receipts = commandReceipts
+                            receipts = commandReceipts,
+                            savedPoolsState = savedPoolsState,
+                            onRenameSavedPool = onRenameSavedPool,
+                            onDeleteSavedPool = onDeleteSavedPool,
+                            onSaveCurrentPool = onSaveCurrentPool,
+                            onMarkPreferred = onMarkPreferredSavedPool,
+                            onResetVault = onResetVault,
+                            vaultDiagnostics = vaultDiagnostics
                         )
                     }
                 }

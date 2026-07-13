@@ -1,13 +1,16 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cloud backup rules (API 31+).
+  Exclude the encrypted saved-pools vault from all backup and device transfer.
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <!-- Default: include app data -->
+    <include domain="sharedpref" path="." />
+    <include domain="file" path="." />
+    <!-- Never back up the secure vault (also under noBackupFilesDir). -->
+    <exclude domain="file" path="saved_pools_v1.enc" />
+    <exclude domain="file" path="saved_pools_v1.enc.tmp" />
+    <exclude domain="root" path="no_backup/saved_pools_v1.enc" />
+    <exclude domain="root" path="no_backup/saved_pools_v1.enc.tmp" />
+    <exclude domain="device_file" path="saved_pools_v1.enc" />
 </full-backup-content>

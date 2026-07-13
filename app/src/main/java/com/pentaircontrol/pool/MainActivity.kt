@@ -14,6 +14,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.pentaircontrol.pool.savedpools.AndroidKeystoreVaultCipher
+import com.pentaircontrol.pool.savedpools.AtomicVaultFileStore
 import com.pentaircontrol.pool.ui.PoolApp
 import com.pentaircontrol.pool.ui.PoolViewModel
 import com.pentaircontrol.pool.ui.PoolViewModelFactory
@@ -56,6 +58,8 @@ class MainActivity : ComponentActivity() {
                     val canRetry by vm.canRetryConnection.collectAsStateWithLifecycle()
                     val canRememberUnit by vm.canRememberTemperatureUnit.collectAsStateWithLifecycle()
                     val savedUnit by vm.savedTemperatureUnit.collectAsStateWithLifecycle()
+                    val savedPoolsState by vm.savedPoolsState.collectAsStateWithLifecycle()
+                    val passwordPrompt by vm.passwordPrompt.collectAsStateWithLifecycle()
 
                     PoolApp(
                         connection = connection,
@@ -67,9 +71,13 @@ class MainActivity : ComponentActivity() {
                         appearance = appearance,
                         onAppearanceSelected = vm::setAppearance,
                         onDiscover = vm::discover,
-                        onConnect = vm::connect,
-                        onManualConnect = vm::connectManual,
-                        onRemoteConnect = { code, pass -> vm.connectRemote(code, pass) },
+                        onConnect = { gw, pass, save -> vm.connect(gw, pass, save) },
+                        onManualConnect = { ip, port, pass, save ->
+                            vm.connectManual(ip, port, pass, save)
+                        },
+                        onRemoteConnect = { code, pass, save ->
+                            vm.connectRemote(code, pass, save)
+                        },
                         onSimulator = vm::connectSimulator,
                         onDisconnect = vm::disconnect,
                         onToggleCircuit = vm::toggleCircuit,
@@ -86,7 +94,24 @@ class MainActivity : ComponentActivity() {
                         canRememberTemperatureUnit = canRememberUnit,
                         canRetryConnection = canRetry,
                         onRetryConnection = vm::retryConnection,
-                        onClearStatusMessage = vm::clearStatusMessage
+                        onClearStatusMessage = vm::clearStatusMessage,
+                        savedPoolsState = savedPoolsState,
+                        passwordPrompt = passwordPrompt,
+                        onConnectSavedPool = vm::connectSavedPool,
+                        onSubmitSavedPassword = { id, pass, remember ->
+                            vm.submitSavedPoolPassword(id, pass, remember)
+                        },
+                        onDismissPasswordPrompt = vm::dismissPasswordPrompt,
+                        onRenameSavedPool = vm::renameSavedPool,
+                        onDeleteSavedPool = vm::deleteSavedPool,
+                        onSaveCurrentPool = { vm.saveCurrentConnectedPool(rememberPassword = false) },
+                        onMarkPreferredSavedPool = vm::markPreferredSavedPool,
+                        onRetryVault = vm::refreshSavedPools,
+                        onResetVault = vm::resetSavedPoolsVault,
+                        // Diagnostics only — no secrets, no "show secret" affordance.
+                        vaultDiagnostics =
+                            "schema=v1 · alias=${AndroidKeystoreVaultCipher.KEY_ALIAS} · " +
+                                "file=${AtomicVaultFileStore.VAULT_FILE_NAME} · noBackup"
                     )
                 }
             }

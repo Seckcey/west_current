@@ -1,19 +1,23 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Data extraction rules for cloud backup and device-to-device transfer (API 31+).
+  The encrypted saved-pools vault must never leave the device.
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <include domain="sharedpref" path="." />
+        <include domain="file" path="." />
+        <exclude domain="file" path="saved_pools_v1.enc" />
+        <exclude domain="file" path="saved_pools_v1.enc.tmp" />
+        <exclude domain="device_file" path="saved_pools_v1.enc" />
+        <exclude domain="root" path="no_backup/" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <include domain="sharedpref" path="." />
+        <include domain="file" path="." />
+        <exclude domain="file" path="saved_pools_v1.enc" />
+        <exclude domain="file" path="saved_pools_v1.enc.tmp" />
+        <exclude domain="device_file" path="saved_pools_v1.enc" />
+        <exclude domain="root" path="no_backup/" />
     </device-transfer>
-    -->
 </data-extraction-rules>

@@ -46,6 +46,9 @@ import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.domain.TemperatureUnitSource
+import com.pentaircontrol.pool.savedpools.SavedPoolId
+import com.pentaircontrol.pool.savedpools.SavedPoolSummary
+import com.pentaircontrol.pool.savedpools.SavedPoolsListState
 import com.pentaircontrol.pool.ui.components.rememberNowMs
 import com.pentaircontrol.pool.ui.presentation.lastUpdatedText
 import com.pentaircontrol.pool.ui.presentation.summarizeConnection
@@ -70,7 +73,14 @@ fun SettingsScreen(
     savedUnit: TemperatureUnit? = null,
     /** True when confirmations can be remembered (controller reported an identity). */
     canRememberUnit: Boolean = true,
-    receipts: List<CommandReceipt>
+    receipts: List<CommandReceipt>,
+    savedPoolsState: SavedPoolsListState = SavedPoolsListState.Available(emptyList()),
+    onRenameSavedPool: (SavedPoolId, String) -> Unit = { _, _ -> },
+    onDeleteSavedPool: (SavedPoolId) -> Unit = {},
+    onSaveCurrentPool: () -> Unit = {},
+    onMarkPreferred: (SavedPoolId) -> Unit = {},
+    onResetVault: () -> Unit = {},
+    vaultDiagnostics: String? = null
 ) {
     val hasSavedUnit = savedUnit != null
     Column(
@@ -226,6 +236,17 @@ fun SettingsScreen(
             }
         }
 
+        // Saved pools
+        SavedPoolsSettingsCard(
+            connection = connection,
+            savedPoolsState = savedPoolsState,
+            onRename = onRenameSavedPool,
+            onDelete = onDeleteSavedPool,
+            onSaveCurrent = onSaveCurrentPool,
+            onMarkPreferred = onMarkPreferred,
+            onResetVault = onResetVault
+        )
+
         // Connection
         val summary = summarizeConnection(connection, canRetry, hasLastKnownData = site != null)
         SettingsCard(title = "Connection") {
@@ -276,7 +297,8 @@ fun SettingsScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                "System codes and passwords are never saved on this phone.",
+                "Saved pool connections are optional and encrypted on this phone only. " +
+                    "They are not backed up or transferred to another device.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp)
@@ -316,6 +338,17 @@ fun SettingsScreen(
                         DiagnosticRow("Connection", summary.technicalDetail)
                         DiagnosticRow("Data source", site?.source?.name ?: "—")
                         DiagnosticRow("Controller", site?.controllerVersion ?: "—")
+                        vaultDiagnostics?.let {
+                            DiagnosticRow("Saved pools vault", it)
+                        }
+                        when (val sp = savedPoolsState) {
+                            is SavedPoolsListState.Available ->
+                                DiagnosticRow("Saved pools", "${sp.pools.size} profile(s)")
+                            is SavedPoolsListState.Unreadable ->
+                                DiagnosticRow("Saved pools", "unreadable (${sp.health})")
+                            is SavedPoolsListState.Loading ->
+                                DiagnosticRow("Saved pools", "loading")
+                        }
                         DiagnosticRow(
                             "Temperature unit",
                             site?.let { "${it.temperatureUnit.name} (${it.temperatureUnitSource.name})" } ?: "—"
@@ -416,6 +449,188 @@ fun SettingsScreen(
         }
 
         Spacer(Modifier.height(20.dp))
+    }
+}
+
+@Composable
+private fun SavedPoolsSettingsCard(
+    connection: ConnectionStatus,
+    savedPoolsState: SavedPoolsListState,
+    onRename: (SavedPoolId, String) -> Unit,
+    onDelete: (SavedPoolId) -> Unit,
+    onSaveCurrent: () -> Unit,
+    onMarkPreferred: (SavedPoolId) -> Unit,
+    onResetVault: () -> Unit
+) {
+    var renameId by remember { mutableStateOf<SavedPoolId?>(null) }
+    var renameName by remember { mutableStateOf("") }
+    var removeId by remember { mutableStateOf<Pair<SavedPoolId, String>?>(null) }
+    var showReset by remember { mutableStateOf(false) }
+
+    SettingsCard(title = "Saved pools") {
+        Text(
+            "Pools you choose to save are encrypted on this phone. " +
+                "Passwords are optional and off by default. " +
+                "Saving or reconnecting never sends equipment commands by itself.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 8.dp)
+        )
+
+        if (connection.isLiveConnected && connection !is ConnectionStatus.Simulator) {
+            OutlinedButton(
+                onClick = onSaveCurrent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .padding(bottom = 8.dp)
+            ) {
+                Text("Save current pool on this phone")
+            }
+        }
+
+        when (savedPoolsState) {
+            is SavedPoolsListState.Loading -> Text(
+                "Loading…",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            is SavedPoolsListState.Unreadable -> {
+                Text(
+                    "Saved pools could not be opened on this device.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error
+                )
+                TextButton(onClick = { showReset = true }) {
+                    Text("Reset saved pools")
+                }
+            }
+            is SavedPoolsListState.Available -> {
+                if (savedPoolsState.pools.isEmpty()) {
+                    Text(
+                        "No pools saved on this phone yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    savedPoolsState.pools.forEach { pool ->
+                        SavedPoolManageRow(
+                            pool = pool,
+                            onRename = {
+                                renameId = pool.id
+                                renameName = pool.displayName
+                            },
+                            onRemove = { removeId = pool.id to pool.displayName },
+                            onPrefer = { onMarkPreferred(pool.id) }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                    }
+                    TextButton(onClick = { showReset = true }) {
+                        Text("Reset all saved pools")
+                    }
+                }
+            }
+        }
+    }
+
+    renameId?.let { id ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { renameId = null },
+            title = { Text("Rename pool") },
+            text = {
+                androidx.compose.material3.OutlinedTextField(
+                    value = renameName,
+                    onValueChange = { renameName = it },
+                    label = { Text("Pool name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (renameName.isNotBlank()) {
+                            onRename(id, renameName.trim())
+                            renameId = null
+                        }
+                    },
+                    enabled = renameName.isNotBlank()
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameId = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    removeId?.let { (id, name) ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { removeId = null },
+            title = { Text("Remove saved pool?") },
+            text = {
+                Text(
+                    "“$name” will be removed from this phone. " +
+                        "If it is currently connected, the connection can continue until you disconnect."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDelete(id)
+                    removeId = null
+                }) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { removeId = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showReset) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showReset = false },
+            title = { Text("Reset all saved pools?") },
+            text = {
+                Text(
+                    "Removes every saved pool and encrypted connection detail from this phone. " +
+                        "Appearance and other settings stay."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onResetVault()
+                    showReset = false
+                }) { Text("Reset") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReset = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SavedPoolManageRow(
+    pool: SavedPoolSummary,
+    onRename: () -> Unit,
+    onRemove: () -> Unit,
+    onPrefer: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Text(pool.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Text(
+            buildString {
+                append(pool.routeKindLabel)
+                if (pool.hasLocalRoute && pool.hasRemoteRoute) append(" · local + remote")
+                append(" · ")
+                append(if (pool.passwordRequired) "Password required" else "Ready to connect")
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = onRename) { Text("Rename") }
+            TextButton(onClick = onPrefer) { Text("Prefer") }
+            TextButton(onClick = onRemove) { Text("Remove") }
+        }
     }
 }
 

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -23,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
@@ -34,7 +36,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -59,17 +64,25 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.selection.selectable
 import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.DiscoveredGateway
+import com.pentaircontrol.pool.savedpools.ConnectSaveOptions
+import com.pentaircontrol.pool.savedpools.SavedPoolId
+import com.pentaircontrol.pool.savedpools.SavedPoolPasswordPrompt
+import com.pentaircontrol.pool.savedpools.SavedPoolSummary
+import com.pentaircontrol.pool.savedpools.SavedPoolsListState
 import com.pentaircontrol.pool.ui.theme.AppearanceMode
 import com.pentaircontrol.pool.ui.theme.WestCurrentTheme
+import java.text.DateFormat
+import java.util.Date
 
 private enum class ConnectChoice { FIND, REMOTE, MANUAL, DEMO }
 
 /**
  * Welcome + connection experience. Four plain-language choices; no protocol
  * vocabulary outside the advanced/manual section.
+ *
+ * Recent pools (Phase 1.6) appear above manual options when the vault has profiles.
  */
 @Composable
 fun ConnectScreen(
@@ -78,14 +91,27 @@ fun ConnectScreen(
     appearance: AppearanceMode,
     onAppearanceSelected: (AppearanceMode) -> Unit,
     onDiscover: () -> Unit,
-    onConnect: (DiscoveredGateway, String) -> Unit,
-    onManualConnect: (String, Int, String) -> Unit,
-    onRemoteConnect: (systemCode: String, password: String) -> Unit,
-    onSimulator: () -> Unit
+    onConnect: (DiscoveredGateway, String, ConnectSaveOptions) -> Unit,
+    onManualConnect: (String, Int, String, ConnectSaveOptions) -> Unit,
+    onRemoteConnect: (systemCode: String, password: String, ConnectSaveOptions) -> Unit,
+    onSimulator: () -> Unit,
+    savedPoolsState: SavedPoolsListState = SavedPoolsListState.Available(emptyList()),
+    passwordPrompt: SavedPoolPasswordPrompt? = null,
+    onConnectSavedPool: (SavedPoolId) -> Unit = {},
+    onSubmitSavedPassword: (SavedPoolId, String, Boolean) -> Unit = { _, _, _ -> },
+    onDismissPasswordPrompt: () -> Unit = {},
+    onRenameSavedPool: (SavedPoolId, String) -> Unit = { _, _ -> },
+    onDeleteSavedPool: (SavedPoolId) -> Unit = {},
+    onRetryVault: () -> Unit = {},
+    onResetVault: () -> Unit = {}
 ) {
     var expanded by rememberSaveable { mutableStateOf<ConnectChoice?>(null) }
     var showAppearanceDialog by remember { mutableStateOf(false) }
-    val busy = connection is ConnectionStatus.Connecting
+    var renameTarget by remember { mutableStateOf<SavedPoolSummary?>(null) }
+    var removeTarget by remember { mutableStateOf<SavedPoolSummary?>(null) }
+    var showResetConfirm by remember { mutableStateOf(false) }
+    val busy = connection is ConnectionStatus.Connecting ||
+        connection is ConnectionStatus.Reconnecting
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(
@@ -154,6 +180,29 @@ fun ConnectScreen(
                         modifier = Modifier.padding(start = 10.dp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+
+            when (val pools = savedPoolsState) {
+                is SavedPoolsListState.Loading -> Unit
+                is SavedPoolsListState.Available -> {
+                    if (pools.pools.isNotEmpty()) {
+                        RecentPoolsSection(
+                            pools = pools.pools,
+                            busy = busy,
+                            onConnect = onConnectSavedPool,
+                            onRename = { renameTarget = it },
+                            onRemove = { removeTarget = it }
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+                is SavedPoolsListState.Unreadable -> {
+                    VaultUnreadableCard(
+                        onRetry = onRetryVault,
+                        onReset = { showResetConfirm = true }
+                    )
+                    Spacer(Modifier.height(8.dp))
                 }
             }
 
@@ -227,13 +276,14 @@ fun ConnectScreen(
                 )
                 is ConnectionStatus.AuthenticationRequired -> ConnectProblemCard(
                     "Sign-in needed",
-                    "The remote password wasn't accepted. Check it and try again."
+                    "The password wasn't accepted. Check it and try again."
                 )
                 else -> Unit
             }
 
             Text(
-                "System codes and passwords are never saved on this phone.",
+                "You can optionally save a pool on this phone after a successful connection. " +
+                    "Saved connection details are encrypted on this device only.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -252,6 +302,293 @@ fun ConnectScreen(
             onDismiss = { showAppearanceDialog = false }
         )
     }
+
+    passwordPrompt?.let { prompt ->
+        SavedPasswordDialog(
+            displayName = prompt.displayName,
+            onSubmit = { password, remember ->
+                onSubmitSavedPassword(prompt.profileId, password, remember)
+            },
+            onDismiss = onDismissPasswordPrompt
+        )
+    }
+
+    renameTarget?.let { target ->
+        RenamePoolDialog(
+            currentName = target.displayName,
+            onConfirm = { name ->
+                onRenameSavedPool(target.id, name)
+                renameTarget = null
+            },
+            onDismiss = { renameTarget = null }
+        )
+    }
+
+    removeTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { removeTarget = null },
+            title = { Text("Remove saved pool?") },
+            text = {
+                Text(
+                    "“${target.displayName}” will be removed from this phone. " +
+                        "You can save it again after a future connection."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteSavedPool(target.id)
+                    removeTarget = null
+                }) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { removeTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            title = { Text("Reset saved pools?") },
+            text = {
+                Text(
+                    "This removes all saved pools and their encrypted connection details " +
+                        "from this phone. Appearance and other settings are kept."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onResetVault()
+                    showResetConfirm = false
+                }) { Text("Reset saved pools") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun RecentPoolsSection(
+    pools: List<SavedPoolSummary>,
+    busy: Boolean,
+    onConnect: (SavedPoolId) -> Unit,
+    onRename: (SavedPoolSummary) -> Unit,
+    onRemove: (SavedPoolSummary) -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+        Text(
+            "Recent pools",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .align(Alignment.Start)
+                .padding(bottom = 8.dp)
+        )
+        pools.forEach { pool ->
+            RecentPoolCard(
+                pool = pool,
+                busy = busy,
+                onConnect = { onConnect(pool.id) },
+                onRename = { onRename(pool) },
+                onRemove = { onRemove(pool) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun RecentPoolCard(
+    pool: SavedPoolSummary,
+    busy: Boolean,
+    onConnect: () -> Unit,
+    onRename: () -> Unit,
+    onRemove: () -> Unit
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 72.dp)
+                .padding(start = 14.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(pool.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(
+                    pool.routeKindLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Last connected ${formatLastConnected(pool.lastSuccessAtMs)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    if (pool.passwordRequired) "Password required" else "Ready to connect",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (pool.passwordRequired) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        WestCurrentTheme.status.connected
+                    },
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+            TextButton(
+                onClick = onConnect,
+                enabled = !busy,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+            ) {
+                Text("Connect", fontWeight = FontWeight.Bold)
+            }
+            Box {
+                IconButton(onClick = { menuOpen = true }, enabled = !busy) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "More actions")
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Rename") },
+                        onClick = {
+                            menuOpen = false
+                            onRename()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Remove") },
+                        onClick = {
+                            menuOpen = false
+                            onRemove()
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultUnreadableCard(onRetry: () -> Unit, onReset: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text(
+                "Saved pools could not be opened on this device.",
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Text(
+                "You can retry, or reset saved pools on this phone. " +
+                    "Reset does not change appearance or other settings.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 8.dp)
+            ) {
+                TextButton(onClick = onRetry) { Text("Retry") }
+                TextButton(onClick = onReset) { Text("Reset saved pools") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedPasswordDialog(
+    displayName: String,
+    onSubmit: (password: String, remember: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    var remember by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Password for $displayName") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Enter the pool password. The system code and address are already saved.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { remember = !remember }
+                        .defaultMinSize(minHeight = 48.dp)
+                ) {
+                    Checkbox(checked = remember, onCheckedChange = { remember = it })
+                    Text(
+                        "Remember password securely",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSubmit(password, remember) }) {
+                Text("Connect")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun RenamePoolDialog(
+    currentName: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var name by remember { mutableStateOf(currentName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename pool") },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Pool name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { if (name.isNotBlank()) onConfirm(name.trim()) },
+                enabled = name.isNotBlank()
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 /** Shared appearance picker dialog (System / Light / Dark). */
@@ -369,8 +706,12 @@ private fun FindMyPoolSection(
     gateways: List<DiscoveredGateway>,
     busy: Boolean,
     onDiscover: () -> Unit,
-    onConnect: (DiscoveredGateway, String) -> Unit
+    onConnect: (DiscoveredGateway, String, ConnectSaveOptions) -> Unit
 ) {
+    var savePool by rememberSaveable { mutableStateOf(false) }
+    var rememberPassword by rememberSaveable { mutableStateOf(false) }
+    var password by remember { mutableStateOf("") }
+
     Column {
         Button(
             onClick = onDiscover,
@@ -390,6 +731,26 @@ private fun FindMyPoolSection(
                 modifier = Modifier.padding(top = 10.dp)
             )
         } else {
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Password (usually blank)") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+            )
+            SaveConsentBlock(
+                savePool = savePool,
+                onSavePool = {
+                    savePool = it
+                    if (!it) rememberPassword = false
+                },
+                rememberPassword = rememberPassword,
+                onRememberPassword = { rememberPassword = it },
+                showRemember = password.isNotBlank()
+            )
             gateways.forEach { gw ->
                 Row(
                     modifier = Modifier
@@ -397,7 +758,13 @@ private fun FindMyPoolSection(
                         .padding(top = 10.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(MaterialTheme.colorScheme.surface)
-                        .clickable(enabled = !busy, role = Role.Button) { onConnect(gw, "") }
+                        .clickable(enabled = !busy, role = Role.Button) {
+                            onConnect(
+                                gw,
+                                password,
+                                ConnectSaveOptions(savePool, rememberPassword && savePool)
+                            )
+                        }
                         .defaultMinSize(minHeight = 56.dp)
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                         .semantics(mergeDescendants = true) {},
@@ -430,14 +797,16 @@ private fun FindMyPoolSection(
 @Composable
 private fun RemoteSection(
     busy: Boolean,
-    onRemoteConnect: (String, String) -> Unit
+    onRemoteConnect: (String, String, ConnectSaveOptions) -> Unit
 ) {
     var systemCode by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var savePool by rememberSaveable { mutableStateOf(false) }
+    var rememberPassword by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
             "Your system code is printed on the ScreenLogic label — 6 characters, " +
-                "like A1-B2-C3. Nothing you enter here is saved on this phone.",
+                "like A1-B2-C3.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -458,8 +827,24 @@ private fun RemoteSection(
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
+        SaveConsentBlock(
+            savePool = savePool,
+            onSavePool = {
+                savePool = it
+                if (!it) rememberPassword = false
+            },
+            rememberPassword = rememberPassword,
+            onRememberPassword = { rememberPassword = it },
+            showRemember = password.isNotBlank()
+        )
         Button(
-            onClick = { onRemoteConnect(systemCode, password) },
+            onClick = {
+                onRemoteConnect(
+                    systemCode,
+                    password,
+                    ConnectSaveOptions(savePool, rememberPassword && savePool)
+                )
+            },
             enabled = !busy && systemCode.isNotBlank(),
             modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
             shape = RoundedCornerShape(12.dp)
@@ -472,11 +857,13 @@ private fun RemoteSection(
 @Composable
 private fun ManualSection(
     busy: Boolean,
-    onManualConnect: (String, Int, String) -> Unit
+    onManualConnect: (String, Int, String, ConnectSaveOptions) -> Unit
 ) {
     var ip by rememberSaveable { mutableStateOf("") }
     var port by rememberSaveable { mutableStateOf("80") }
     var password by remember { mutableStateOf("") }
+    var savePool by rememberSaveable { mutableStateOf(false) }
+    var rememberPassword by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
             "Connect straight to a pool controller at a known address on your network.",
@@ -508,16 +895,82 @@ private fun ManualSection(
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
+        SaveConsentBlock(
+            savePool = savePool,
+            onSavePool = {
+                savePool = it
+                if (!it) rememberPassword = false
+            },
+            rememberPassword = rememberPassword,
+            onRememberPassword = { rememberPassword = it },
+            showRemember = password.isNotBlank()
+        )
         Button(
             onClick = {
                 val p = port.toIntOrNull() ?: 80
-                if (ip.isNotBlank()) onManualConnect(ip, p, password)
+                if (ip.isNotBlank()) {
+                    onManualConnect(
+                        ip,
+                        p,
+                        password,
+                        ConnectSaveOptions(savePool, rememberPassword && savePool)
+                    )
+                }
             },
             enabled = !busy && ip.isNotBlank(),
             modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
             shape = RoundedCornerShape(12.dp)
         ) {
             Text("Connect")
+        }
+    }
+}
+
+@Composable
+private fun SaveConsentBlock(
+    savePool: Boolean,
+    onSavePool: (Boolean) -> Unit,
+    rememberPassword: Boolean,
+    onRememberPassword: (Boolean) -> Unit,
+    showRemember: Boolean
+) {
+    Column(modifier = Modifier.padding(top = 4.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onSavePool(!savePool) }
+                .defaultMinSize(minHeight = 48.dp)
+        ) {
+            Checkbox(checked = savePool, onCheckedChange = onSavePool)
+            Column {
+                Text("Save this pool on this phone", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Stored encrypted on this phone. You can remove it later. " +
+                        "Saving never sends equipment commands.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        AnimatedVisibility(visible = savePool && showRemember) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onRememberPassword(!rememberPassword) }
+                    .defaultMinSize(minHeight = 48.dp)
+            ) {
+                Checkbox(checked = rememberPassword, onCheckedChange = onRememberPassword)
+                Column {
+                    Text("Remember password securely", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Optional. Off by default. Password is encrypted on this phone only.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
     }
 }
@@ -548,5 +1001,14 @@ private fun ConnectProblemCard(title: String, body: String) {
                 )
             }
         }
+    }
+}
+
+private fun formatLastConnected(ms: Long): String {
+    if (ms <= 0L) return "unknown"
+    return try {
+        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(ms))
+    } catch (_: Exception) {
+        "recently"
     }
 }

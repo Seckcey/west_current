@@ -398,6 +398,13 @@ class SiteSession(
     fun canRememberTemperatureUnitForActiveController(): Boolean =
         activeControllerIdentity.get() != null
 
+    /**
+     * Controller-reported preference identity for the active connection, or null.
+     * Never derived from credentials. Safe for saved-pool merge matching only —
+     * not for encryption and not for UI display of secrets.
+     */
+    fun activeControllerIdentity(): String? = activeControllerIdentity.get()
+
     @VisibleForTesting
     fun activeControllerIdentityForTest(): String? = activeControllerIdentity.get()
 
@@ -885,6 +892,13 @@ class SiteSession(
 
     @VisibleForTesting
     fun connectionGenerationForTest(): Int = connectionGeneration.get()
+
+    /**
+     * In-memory connection target for the active session only.
+     * Used to optionally save a pool after success. Never persisted to ordinary preferences.
+     * Callers must not put this into StateFlow or logs.
+     */
+    fun activeConnectionTarget(): AdapterConnectionTarget? = activeTargetRef.get()
 
     @VisibleForTesting
     fun activeConnectionTargetForTest(): AdapterConnectionTarget? = activeTargetRef.get()

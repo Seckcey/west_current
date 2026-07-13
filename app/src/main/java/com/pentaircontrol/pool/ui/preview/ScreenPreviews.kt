@@ -166,9 +166,9 @@ private fun ConnectDarkPreview() {
             appearance = AppearanceMode.DARK,
             onAppearanceSelected = {},
             onDiscover = {},
-            onConnect = { _, _ -> },
-            onManualConnect = { _, _, _ -> },
-            onRemoteConnect = { _, _ -> },
+            onConnect = { _, _, _ -> },
+            onManualConnect = { _, _, _, _ -> },
+            onRemoteConnect = { _, _, _ -> },
             onSimulator = {}
         )
     }
@@ -184,9 +184,9 @@ private fun ConnectLightPreview() {
             appearance = AppearanceMode.LIGHT,
             onAppearanceSelected = {},
             onDiscover = {},
-            onConnect = { _, _ -> },
-            onManualConnect = { _, _, _ -> },
-            onRemoteConnect = { _, _ -> },
+            onConnect = { _, _, _ -> },
+            onManualConnect = { _, _, _, _ -> },
+            onRemoteConnect = { _, _, _ -> },
             onSimulator = {}
         )
     }
