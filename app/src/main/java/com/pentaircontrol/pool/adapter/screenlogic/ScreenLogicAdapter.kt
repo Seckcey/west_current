@@ -4,12 +4,14 @@ import com.pentaircontrol.pool.domain.AdapterConnectionTarget
 import com.pentaircontrol.pool.domain.Capability
 import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.ConnectionStatus
+import com.pentaircontrol.pool.domain.ControllerPreferenceIdentityProvider
 import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.DomainCommand
 import com.pentaircontrol.pool.domain.DomainCommandKind
 import com.pentaircontrol.pool.domain.PoolSystemAdapter
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.TemperatureUnit
+import com.pentaircontrol.pool.domain.TemperatureUnitSource
 import com.pentaircontrol.pool.protocol.Discovery
 import com.pentaircontrol.pool.protocol.RemoteLogin
 import com.pentaircontrol.pool.protocol.ScreenLogicClient
@@ -22,13 +24,19 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * Wraps existing ScreenLogic protocol client behind the vendor-neutral adapter boundary.
- * All protocol integers and packet codes stay inside this adapter + protocol package.
  *
- * Accepts only [ScreenLogicLocalTarget] and [ScreenLogicRemoteTarget].
- * Password is passed into [ScreenLogicClient] only and is not retained on this adapter.
- * Temperature unit is [TemperatureUnit.UNKNOWN] until the session confirms a unit.
+ * Temperature unit precedence for snapshots:
+ * 1. Controller-reported unit from [ScreenLogicClient.configuredTemperatureUnit]
+ * 2. [fallbackTemperatureUnit] (session / saved preference)
+ * 3. [TemperatureUnit.UNKNOWN]
+ *
+ * Saved/manual fallbacks never override a valid controller-reported unit.
+ *
+ * Preference identity comes only from the controller-reported CTRLCONFIG ID
+ * (see [controllerPreferenceIdentity]) — never from system codes, passwords,
+ * addresses, ports, or targets.
  */
-class ScreenLogicAdapter : PoolSystemAdapter {
+class ScreenLogicAdapter : PoolSystemAdapter, ControllerPreferenceIdentityProvider {
     override val adapterId: String = ScreenLogicIds.ADAPTER_ID
     override val displayName: String = "Pentair ScreenLogic"
 
@@ -38,8 +46,12 @@ class ScreenLogicAdapter : PoolSystemAdapter {
     private var activeLabel: String = ""
     private var activeAddress: String = ""
     private var activePort: Int = 0
-    /** Session-confirmed unit; not inferred from protocol. */
-    private var sessionTemperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN
+
+    /**
+     * Fallback only — used when the controller has not reported a scale.
+     * Never overrides [ScreenLogicClient.configuredTemperatureUnit].
+     */
+    private var fallbackTemperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN
 
     private val _connection = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
     override val connection: StateFlow<ConnectionStatus> = _connection.asStateFlow()
@@ -56,12 +68,60 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         Capability.REMOTE_ACCESS
     )
 
-    /** Apply user-confirmed temperature unit for the remainder of this adapter instance. */
-    fun confirmTemperatureUnit(unit: TemperatureUnit) {
-        if (unit == TemperatureUnit.UNKNOWN) return
-        sessionTemperatureUnit = unit
-        _snapshot.value = _snapshot.value?.withConfirmedUnit(unit)
+    /** Controller-reported unit for the active client, if known. */
+    fun controllerReportedTemperatureUnit(): TemperatureUnit? =
+        client?.configuredTemperatureUnit
+
+    /**
+     * Stable per-controller preference identity from the controller-reported
+     * CTRLCONFIG ID (unsigned decimal). Identical for local and remote
+     * connections to the same controller; unaffected by DHCP address changes or
+     * system-code edits. Null until the controller reports its ID — callers must
+     * then keep preferences session-only.
+     *
+     * Sentinel values (0 and 0xFFFFFFFF) are treated as untrustworthy — some
+     * firmware reports placeholder IDs, and a shared placeholder would let one
+     * controller's saved preference bleed onto another. Those sessions stay
+     * session-only.
+     */
+    override fun controllerPreferenceIdentity(): String? =
+        identityFromControllerId(client?.controllerId)
+
+    /**
+     * Set fallback unit used only when the controller has not reported a scale.
+     * Does not erase a controller-reported unit on the current snapshot.
+     */
+    fun setFallbackTemperatureUnit(unit: TemperatureUnit) {
+        fallbackTemperatureUnit = unit
+        val configured = client?.configuredTemperatureUnit
+        if (configured != null) {
+            // Keep authoritative controller labeling.
+            _snapshot.value = _snapshot.value?.withConfirmedUnit(
+                configured,
+                TemperatureUnitSource.CONTROLLER
+            )
+            return
+        }
+        if (unit == TemperatureUnit.UNKNOWN) {
+            _snapshot.value = _snapshot.value?.withConfirmedUnit(
+                TemperatureUnit.UNKNOWN,
+                TemperatureUnitSource.UNKNOWN
+            )
+        } else {
+            _snapshot.value = _snapshot.value?.withConfirmedUnit(
+                unit,
+                TemperatureUnitSource.SAVED_OR_SESSION
+            )
+        }
     }
+
+    /** Clears fallback only; controller-reported unit remains if present. */
+    fun clearFallbackTemperatureUnit() {
+        setFallbackTemperatureUnit(TemperatureUnit.UNKNOWN)
+    }
+
+    /** @deprecated Use [setFallbackTemperatureUnit]. Kept for call-site compatibility. */
+    fun confirmTemperatureUnit(unit: TemperatureUnit) = setFallbackTemperatureUnit(unit)
 
     override suspend fun discoverGateways(): List<DiscoveredGateway> {
         return Discovery.search().map { ScreenLogicMapper.gatewayInfoToDiscovered(it) }
@@ -77,15 +137,12 @@ class ScreenLogicAdapter : PoolSystemAdapter {
             )
         }
         disconnectInternal()
-        // Do not reset session unit here if SiteSession re-applies after connect;
-        // default UNKNOWN until confirmTemperatureUnit is called.
-        sessionTemperatureUnit = TemperatureUnit.UNKNOWN
+        // Fallback may already have been set by SiteSession before connect; keep it.
         _connection.value = ConnectionStatus.Connecting
         try {
             when (target) {
                 is ScreenLogicLocalTarget -> {
                     val gw = ScreenLogicMapper.discoveredToGatewayInfo(target.gateway, isRemote = false)
-                    // Password is not retained on this adapter after client construction.
                     val c = ScreenLogicClient(gw, target.password)
                     c.connect()
                     client = c
@@ -135,7 +192,6 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         } catch (e: Exception) {
             client = null
             if (_connection.value !is ConnectionStatus.AuthenticationRequired) {
-                // Never include target object (may hold password) in the failure message.
                 _connection.value = ConnectionStatus.ConnectionFailed(
                     e.message ?: "Failed to connect via ScreenLogic"
                 )
@@ -146,7 +202,7 @@ class ScreenLogicAdapter : PoolSystemAdapter {
 
     override suspend fun disconnect() = mutex.withLock {
         disconnectInternal()
-        sessionTemperatureUnit = TemperatureUnit.UNKNOWN
+        fallbackTemperatureUnit = TemperatureUnit.UNKNOWN
         _connection.value = ConnectionStatus.Disconnected
     }
 
@@ -207,6 +263,18 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         }
     }
 
+    private fun effectiveUnit(c: ScreenLogicClient): Pair<TemperatureUnit, TemperatureUnitSource> {
+        val configured = c.configuredTemperatureUnit
+        if (configured != null) {
+            return configured to TemperatureUnitSource.CONTROLLER
+        }
+        val fallback = fallbackTemperatureUnit
+        if (fallback != TemperatureUnit.UNKNOWN) {
+            return fallback to TemperatureUnitSource.SAVED_OR_SESSION
+        }
+        return TemperatureUnit.UNKNOWN to TemperatureUnitSource.UNKNOWN
+    }
+
     private suspend fun pullStatus(c: ScreenLogicClient): SiteSnapshot {
         try {
             c.refreshControllerConfig()
@@ -219,11 +287,13 @@ class ScreenLogicAdapter : PoolSystemAdapter {
             null
         }
         status = status.copy(version = version)
+        val (unit, unitSource) = effectiveUnit(c)
         return ScreenLogicMapper.toDomain(
             status,
             activePath,
-            temperatureUnit = sessionTemperatureUnit
-        )
+            temperatureUnit = unit,
+            circuitConfig = c.circuitConfigRecords()
+        ).copy(temperatureUnitSource = unitSource)
     }
 
     private suspend fun disconnectInternal() {
@@ -232,5 +302,15 @@ class ScreenLogicAdapter : PoolSystemAdapter {
         } catch (_: Exception) {
         }
         client = null
+    }
+
+    companion object {
+        /**
+         * Identity derivation from a controller-reported ID. Sentinel/placeholder
+         * IDs (0, 0xFFFFFFFF) yield null so those sessions remain session-only.
+         */
+        internal fun identityFromControllerId(id: Long?): String? =
+            id?.takeIf { it != 0L && it != 0xFFFF_FFFFL }
+                ?.let { "pentair.screenlogic:controller:$it" }
     }
 }

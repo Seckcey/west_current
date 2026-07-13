@@ -88,7 +88,9 @@ object PoolStatusDecoder {
                 val delay = r.readUInt8()
                 circuits += Circuit(
                     id = id,
-                    name = defaultCircuitName(id),
+                    // Safe ID fallback only here; configured names applied later via
+                    // [applyCircuitNames] from structured CTRLCONFIG records only.
+                    name = ControllerConfigDecoder.fallbackName(id),
                     isOn = state != 0,
                     colorSet = colorSet,
                     colorPos = colorPos,
@@ -136,36 +138,15 @@ object PoolStatusDecoder {
     }
 
     /**
-     * Applies circuit names from CTRLCONFIG when available.
+     * Applies **validated** circuit names from structured CTRLCONFIG decode.
+     * Only IDs present as keys in [names] are renamed; others keep safe fallbacks.
      */
     fun applyCircuitNames(status: PoolStatus, names: Map<Int, String>): PoolStatus {
         if (names.isEmpty()) return status
         return status.copy(
             circuits = status.circuits.map { c ->
-                names[c.id]?.let { c.copy(name = it) } ?: c
+                c.copy(name = ControllerConfigDecoder.displayName(c.id, names))
             }
         )
-    }
-
-    private fun defaultCircuitName(id: Int): String = when (id) {
-        500 -> "Spa"
-        501 -> "Waterfall"
-        502 -> "Pool Light"
-        503 -> "Spa Light"
-        504 -> "Cleaner"
-        505 -> "Pool Low"
-        506 -> "Yard Light"
-        507 -> "Aux 6"
-        508 -> "Pool High"
-        510 -> "Feature 1"
-        511 -> "Feature 2"
-        512 -> "Feature 3"
-        513 -> "Feature 4"
-        514 -> "Feature 5"
-        515 -> "Feature 6"
-        516 -> "Feature 7"
-        517 -> "Feature 8"
-        519 -> "AuxEx"
-        else -> "Circuit $id"
     }
 }

@@ -2,6 +2,7 @@ package com.pentaircontrol.pool.protocol
 
 import com.pentaircontrol.pool.data.GatewayInfo
 import com.pentaircontrol.pool.data.PoolStatus
+import com.pentaircontrol.pool.domain.TemperatureUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -12,6 +13,7 @@ import java.io.BufferedOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * TCP client for a Pentair ScreenLogic protocol adapter (local or remote).
@@ -34,6 +36,39 @@ class ScreenLogicClient(
     private val writeMutex = Mutex()
     private val senderId = AtomicInteger(0)
     private val circuitNames = mutableMapOf<Int, String>()
+
+    /** Structured CTRLCONFIG circuit records from the last successful decode. */
+    private val circuitRecords = mutableMapOf<Int, ControllerConfigDecoder.CircuitConfigRecord>()
+
+    /** Copy of the structured circuit configuration, keyed by protocol circuit ID. */
+    fun circuitConfigRecords(): Map<Int, ControllerConfigDecoder.CircuitConfigRecord> =
+        circuitRecords.toMap()
+
+    /**
+     * Controller-reported temperature scale from a successful CTRLCONFIG decode.
+     * Retained for the client lifetime; a later malformed refresh does not clear it.
+     * Reset only when this client instance is discarded / disconnected.
+     */
+    private val learnedConfiguredUnit = AtomicReference<TemperatureUnit?>(null)
+
+    /**
+     * Unit from structured controller configuration, if known.
+     * `isCelsius == true` → [TemperatureUnit.CELSIUS], false → [TemperatureUnit.FAHRENHEIT].
+     * Null when config has not successfully reported a scale.
+     */
+    val configuredTemperatureUnit: TemperatureUnit?
+        get() = learnedConfiguredUnit.get()
+
+    /**
+     * Controller-reported identity (unsigned 32-bit) from the last successfully decoded
+     * CTRLCONFIG header. Retained for the client lifetime; a later malformed refresh
+     * does not clear it. Reset when this client instance disconnects.
+     */
+    private val learnedControllerId = AtomicReference<Long?>(null)
+
+    /** Controller-reported unsigned identity, or null when not (yet) decoded. */
+    val controllerId: Long?
+        get() = learnedControllerId.get()
 
     @Volatile
     var isConnected: Boolean = false
@@ -123,6 +158,10 @@ class ScreenLogicClient(
 
     private fun disconnectInternal() {
         isConnected = false
+        learnedConfiguredUnit.set(null)
+        learnedControllerId.set(null)
+        circuitNames.clear()
+        circuitRecords.clear()
         try {
             input?.close()
         } catch (_: Exception) {
@@ -158,21 +197,46 @@ class ScreenLogicClient(
     }
 
     /**
-     * Best-effort controller config to learn circuit names.
-     * Full parse is large; we extract name strings where possible.
+     * Best-effort controller config for structured circuit ID→name mapping.
+     * Uses [ControllerConfigDecoder] — never sequential string assignment.
      */
     suspend fun refreshControllerConfig() = withContext(Dispatchers.IO) {
         ensureConnected()
         try {
-            // node-screenlogic sends two u32 zeros for controller config
+            // node-screenlogic / screenlogicpy send two u32 zeros for controller config
             val payload = request(
                 MessageCodes.CTRLCONFIG_QUERY,
                 SlMessage.packUInt32x2(0, 0)
             )
-            parseCircuitNames(payload)
+            applyControllerConfig(payload)
         } catch (_: Exception) {
-            // Non-fatal — status still works with default names
+            // Non-fatal — status still works with safe ID fallback names
         }
+    }
+
+    /**
+     * Apply a CTRLCONFIG payload (network or test fixture).
+     * Circuit names update when structured records decode successfully.
+     * Configured temperature unit is only **written** when [ControllerConfigDecoder.Result.isCelsius]
+     * is non-null — a failed/malformed decode never erases a previously learned unit.
+     */
+    fun applyControllerConfig(payload: ByteArray) {
+        val decoded = ControllerConfigDecoder.decode(payload)
+        if (decoded.circuitCount > 0 || decoded.circuitNamesById.isNotEmpty()) {
+            circuitNames.clear()
+            circuitNames.putAll(decoded.circuitNamesById)
+            circuitRecords.clear()
+            circuitRecords.putAll(decoded.circuitRecords)
+        }
+        val isC = decoded.isCelsius
+        if (isC != null) {
+            learnedConfiguredUnit.set(
+                if (isC) TemperatureUnit.CELSIUS else TemperatureUnit.FAHRENHEIT
+            )
+        }
+        // Identity and unit are learned independently: a payload with a valid header but
+        // an invalid unit byte still yields a usable controller ID.
+        decoded.controllerId?.let { learnedControllerId.set(it) }
     }
 
     suspend fun setCircuitState(circuitId: Int, on: Boolean) = withContext(Dispatchers.IO) {
@@ -267,45 +331,6 @@ class ScreenLogicClient(
             off += n
         }
         return buf
-    }
-
-    private fun parseCircuitNames(payload: ByteArray) {
-        // Heuristic: walk payload looking for SL strings that look like circuit names.
-        // Full config decode is large; names are often length-prefixed ASCII near circuit blocks.
-        val r = SlMessage.Reader(payload)
-        val candidates = mutableListOf<String>()
-        try {
-            while (r.remaining() >= 8) {
-                val mark = r.offset
-                try {
-                    val maybeLen = ByteBufferSafe.readInt(payload, mark)
-                    if (maybeLen in 3..32 && mark + 4 + maybeLen <= payload.size) {
-                        val s = String(payload, mark + 4, maybeLen, Charsets.US_ASCII)
-                        if (s.all { it.code in 32..126 } && s.any { it.isLetter() }) {
-                            candidates += s
-                            r.skip(4 + maybeLen + SlMessage.slackForAlignment(maybeLen))
-                            continue
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-                r.skip(1)
-            }
-        } catch (_: Exception) {
-        }
-        // Map sequential names onto known circuit id ranges if we have status later
-        candidates.take(20).forEachIndexed { index, name ->
-            circuitNames[500 + index] = name
-        }
-    }
-
-    private object ByteBufferSafe {
-        fun readInt(data: ByteArray, offset: Int): Int {
-            return (data[offset].toInt() and 0xFF) or
-                ((data[offset + 1].toInt() and 0xFF) shl 8) or
-                ((data[offset + 2].toInt() and 0xFF) shl 16) or
-                ((data[offset + 3].toInt() and 0xFF) shl 24)
-        }
     }
 }
 

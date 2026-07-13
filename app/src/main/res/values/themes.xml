@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Day theme: warm coastal light. Controls the first frame before Compose takes over. -->
     <style name="Theme.PentairPoolControl" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:statusBarColor">#0A4D68</item>
-        <item name="android:navigationBarColor">#051C24</item>
-        <item name="android:windowBackground">#051C24</item>
-        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">#F7F5F0</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

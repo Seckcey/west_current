@@ -5,7 +5,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.pentaircontrol.pool.domain.BodyId
-import com.pentaircontrol.pool.domain.CommandLifecycle
 import com.pentaircontrol.pool.domain.CommandReceipt
 import com.pentaircontrol.pool.domain.CircuitId
 import com.pentaircontrol.pool.domain.ConnectionStatus
@@ -19,6 +18,11 @@ import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.session.SiteSession
 import com.pentaircontrol.pool.settings.AndroidAppPreferencesStore
 import com.pentaircontrol.pool.settings.AppPreferencesStore
+import com.pentaircontrol.pool.settings.InMemoryAppPreferencesStore
+import com.pentaircontrol.pool.ui.presentation.RETRY_FAILED_MESSAGE
+import com.pentaircontrol.pool.ui.presentation.friendlyRejection
+import com.pentaircontrol.pool.ui.presentation.receiptSummary
+import com.pentaircontrol.pool.ui.theme.AppearanceMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -36,10 +40,22 @@ import kotlinx.coroutines.launch
  * Do not use GlobalScope or an application-lifetime free-floating scope.
  */
 class PoolViewModel(
+    private val preferences: AppPreferencesStore = InMemoryAppPreferencesStore(),
     sessionFactory: (CoroutineScope) -> SiteSession
 ) : ViewModel() {
 
     private val session: SiteSession = sessionFactory(viewModelScope)
+
+    /** Non-sensitive display preference: System / Light / Dark appearance. */
+    private val _appearance = MutableStateFlow(
+        AppearanceMode.fromStorage(preferences.getString(AppPreferencesStore.KEY_APPEARANCE))
+    )
+    val appearance: StateFlow<AppearanceMode> = _appearance
+
+    fun setAppearance(mode: AppearanceMode) {
+        _appearance.value = mode
+        preferences.putString(AppPreferencesStore.KEY_APPEARANCE, mode.storageValue)
+    }
 
     val connection: StateFlow<ConnectionStatus> = session.connection
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ConnectionStatus.Disconnected)
@@ -62,6 +78,14 @@ class PoolViewModel(
 
     val canRetryConnection: StateFlow<Boolean> = session.canRetryConnection
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    /** True when unit confirmations can be remembered (controller reported an identity). */
+    val canRememberTemperatureUnit: StateFlow<Boolean> = session.canRememberTemperatureUnit
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    /** Manually saved temperature fallback for the active controller, or null. */
+    val savedTemperatureUnit: StateFlow<TemperatureUnit?> = session.savedTemperatureUnit
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage
@@ -98,18 +122,35 @@ class PoolViewModel(
         viewModelScope.launch {
             val ok = session.retryConnection()
             if (!ok && session.lastError.value != null) {
-                _statusMessage.value = session.lastError.value
+                // Raw error text stays in lastError for Diagnostics.
+                _statusMessage.value = RETRY_FAILED_MESSAGE
             }
         }
     }
 
     fun confirmTemperatureUnit(unit: TemperatureUnit) {
-        session.confirmSessionTemperatureUnit(unit)
-        _statusMessage.value = "Temperature unit set to ${when (unit) {
+        val applied = session.confirmSessionTemperatureUnit(unit)
+        val symbol = when (unit) {
             TemperatureUnit.FAHRENHEIT -> "°F"
             TemperatureUnit.CELSIUS -> "°C"
             TemperatureUnit.UNKNOWN -> "unknown"
-        }} for this session"
+        }
+        // Honest: never announce success for a rejected confirmation, and only
+        // claim "remembered" when the controller reported an identity.
+        _statusMessage.value = when {
+            !applied ->
+                "Your pool controller already reports its temperature scale — nothing changed"
+            session.canRememberTemperatureUnitForActiveController() ->
+                "Temperature unit set to $symbol for this controller"
+            else ->
+                "Temperature unit set to $symbol for this session"
+        }
+    }
+
+    /** Forget saved temperature scale for the connected controller only. */
+    fun forgetSavedTemperatureUnit() {
+        session.forgetSavedTemperatureUnit()
+        _statusMessage.value = "Saved temperature scale forgotten for this controller"
     }
 
     fun toggleCircuit(circuitId: CircuitId, currentlyOn: Boolean) {
@@ -160,25 +201,25 @@ class PoolViewModel(
     private fun publishResult(result: com.pentaircontrol.pool.domain.CommandOrchestrator.SubmitResult) {
         when {
             result.rejectedReason != null ->
-                _statusMessage.value = result.rejectedReason
+                _statusMessage.value = friendlyRejection(result.rejectedReason!!)
             result.receipt != null ->
                 _statusMessage.value = formatReceipt(result.receipt)
         }
     }
 
-    private fun formatReceipt(receipt: CommandReceipt): String {
-        val prefix = when (receipt.lifecycle) {
-            CommandLifecycle.Pending -> "Pending"
-            CommandLifecycle.Applied -> "Confirmed"
-            CommandLifecycle.SentUnverified -> "Sent (unverified)"
-            CommandLifecycle.Failed -> "Failed"
-            CommandLifecycle.TimedOut -> "Timed out"
-        }
-        return listOfNotNull(prefix, receipt.message).joinToString(": ")
-    }
+    private fun formatReceipt(receipt: CommandReceipt): String =
+        receiptSummary(receipt, site.value)
 
-    fun clearStatusMessage() {
-        _statusMessage.value = null
+    /**
+     * Clear the transient status message. When [expected] is given, only clears if the
+     * current message still matches — so an auto-dismiss timer can't wipe a newer message.
+     */
+    fun clearStatusMessage(expected: String? = null) {
+        if (expected == null) {
+            _statusMessage.value = null
+        } else {
+            _statusMessage.compareAndSet(expected, null)
+        }
     }
 
     override fun onCleared() {
@@ -199,8 +240,9 @@ class PoolViewModelFactory(
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         val settings: AppPreferencesStore = AndroidAppPreferencesStore(application)
-        return PoolViewModel { scope ->
-            SiteSession(scope = scope, settings = settings)
-        } as T
+        return PoolViewModel(
+            sessionFactory = { scope -> SiteSession(scope = scope, settings = settings) },
+            preferences = settings
+        ) as T
     }
 }

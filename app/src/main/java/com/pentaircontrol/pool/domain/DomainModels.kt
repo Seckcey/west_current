@@ -277,12 +277,58 @@ data class BodyState(
     val supportsHeat: Boolean = true
 )
 
+/**
+ * Vendor-neutral semantic role of a circuit, derived by the owning adapter from
+ * controller-reported metadata. Never parsed from names or protocol IDs in
+ * domain/UI code.
+ */
+enum class CircuitRole {
+    POOL,
+    SECOND_POOL,
+    SPA,
+    SECOND_SPA,
+    CLEANER,
+    LIGHT,
+    VALVE,
+    SPILLWAY,
+    FEATURE,
+    GENERIC,
+    OTHER
+}
+
+/**
+ * Where a circuit may be presented. Decided conservatively by the adapter:
+ * - [HIDDEN] only when the controller explicitly marks it don't-show/invalid.
+ *   (Same-ID duplicate records never reach the domain at all — the adapter
+ *   collapses them to the first record and notes the collapse in diagnostics.)
+ * - [EQUIPMENT_ONLY] for secondary variants (and technically-suffixed duplicate
+ *   labels) that shouldn't be everyday quick controls but remain real,
+ *   addressable hardware.
+ * - [PRIMARY] otherwise. Distinct circuit IDs are never merged.
+ */
+enum class CircuitVisibility {
+    PRIMARY,
+    EQUIPMENT_ONLY,
+    HIDDEN
+}
+
 data class CircuitState(
     val id: CircuitId,
     val displayName: String,
     val isOn: Boolean,
     val isControllable: Boolean = true,
-    val hasDelay: Boolean = false
+    val hasDelay: Boolean = false,
+    /** Semantic role from controller metadata; GENERIC when unreported. */
+    val role: CircuitRole = CircuitRole.GENERIC,
+    /** Conservative presentation decision; PRIMARY when unreported. */
+    val visibility: CircuitVisibility = CircuitVisibility.PRIMARY,
+    /** Raw controller-configured name before disambiguation, when known. */
+    val configuredName: String? = null,
+    /**
+     * Adapter-composed technical description (protocol ID, interface group,
+     * device ID, …) for the Diagnostics screen only. Never credentials.
+     */
+    val technicalDetail: String? = null
 )
 
 data class ChemistrySnapshot(
@@ -306,6 +352,21 @@ data class SystemCapabilities(
 }
 
 /**
+ * Where [SiteSnapshot.temperatureUnit] came from.
+ * Controller-reported values are authoritative over saved/manual fallbacks.
+ */
+enum class TemperatureUnitSource {
+    /** Equipment configuration reported the scale (e.g. ScreenLogic CTRLCONFIG isCelsius). */
+    CONTROLLER,
+    /** Simulator / adapter-declared profile unit. */
+    ADAPTER,
+    /** Per-controller remembered preference or this-session confirmation. */
+    SAVED_OR_SESSION,
+    /** No known unit — heat setpoints blocked until confirmation or controller report. */
+    UNKNOWN
+}
+
+/**
  * Reported equipment snapshot. Bodies are a list — pool-only and spa-only are valid.
  */
 data class SiteSnapshot(
@@ -321,10 +382,12 @@ data class SiteSnapshot(
     val source: ConnectionPath = ConnectionPath.UNKNOWN,
     val capabilities: SystemCapabilities = SystemCapabilities(),
     /**
-     * System / session temperature unit for this snapshot.
-     * UNKNOWN means heat setpoint submission must wait for explicit session confirmation.
+     * System temperature unit for this snapshot.
+     * UNKNOWN means heat setpoint submission must wait for confirmation or controller report.
      */
-    val temperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN
+    val temperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN,
+    /** Provenance for [temperatureUnit] — drives Settings UX and override rules. */
+    val temperatureUnitSource: TemperatureUnitSource = TemperatureUnitSource.UNKNOWN
 ) {
     val activeCircuitCount: Int get() = circuits.count { it.isOn }
 
@@ -336,12 +399,21 @@ data class SiteSnapshot(
     fun primaryPool(): BodyState? = bodies.find { it.kind == BodyKind.POOL }
     fun primarySpa(): BodyState? = bodies.find { it.kind == BodyKind.SPA }
 
-    /** Re-label all temperatures with a confirmed unit (raw values unchanged). */
-    fun withConfirmedUnit(unit: TemperatureUnit): SiteSnapshot {
-        if (unit == TemperatureUnit.UNKNOWN) return this
+    /**
+     * Re-label all temperatures with an explicit unit (raw numeric values unchanged).
+     * [TemperatureUnit.UNKNOWN] is allowed when forgetting a saved scale for this session.
+     */
+    fun withConfirmedUnit(
+        unit: TemperatureUnit,
+        unitSource: TemperatureUnitSource = when (unit) {
+            TemperatureUnit.UNKNOWN -> TemperatureUnitSource.UNKNOWN
+            else -> TemperatureUnitSource.SAVED_OR_SESSION
+        }
+    ): SiteSnapshot {
         fun Temperature?.relabel(): Temperature? = this?.copy(unit = unit)
         return copy(
             temperatureUnit = unit,
+            temperatureUnitSource = unitSource,
             airTemp = airTemp.relabel(),
             bodies = bodies.map { b ->
                 b.copy(

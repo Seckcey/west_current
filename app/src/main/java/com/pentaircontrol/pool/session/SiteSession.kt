@@ -24,7 +24,10 @@ import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.SystemCapabilities
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
+import com.pentaircontrol.pool.domain.TemperatureUnitSource
+import com.pentaircontrol.pool.domain.ControllerPreferenceIdentityProvider
 import com.pentaircontrol.pool.settings.AppPreferencesStore
+import com.pentaircontrol.pool.settings.ControllerTempUnitStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -92,10 +95,21 @@ class SiteSession(
     private var consecutiveRefreshFailures: Int = 0
 
     /**
-     * User-confirmed temperature unit for the **current** connection session.
-     * Survives reconnect to the same target; cleared on disconnect, close, or new target.
+     * User-confirmed fallback temperature unit for the **current** connection session.
+     * Holds only user-confirmed or saved values — never controller-reported units
+     * (those live on the adapter/snapshot and take precedence). Restored from
+     * per-controller prefs once the controller reports its identity; cleared from
+     * memory on disconnect/close (prefs retained until explicitly forgotten).
      */
     private val confirmedTemperatureUnit = AtomicReference<TemperatureUnit?>(null)
+
+    /**
+     * Controller-reported preference identity for the active connection
+     * (see [ControllerPreferenceIdentityProvider]). Null for the simulator,
+     * for adapters that don't report one, and until the controller's own ID
+     * has been decoded. Never derived from credentials, addresses, or targets.
+     */
+    private val activeControllerIdentity = AtomicReference<String?>(null)
 
     private val lastReconnectAttempts = AtomicInteger(0)
 
@@ -122,6 +136,20 @@ class SiteSession(
     private val _canRetryConnection = MutableStateFlow(false)
     val canRetryConnection: StateFlow<Boolean> = _canRetryConnection.asStateFlow()
 
+    /**
+     * True when a manual unit confirmation can be remembered for the active
+     * controller (a controller-reported identity exists). False → session-only.
+     */
+    private val _canRememberTemperatureUnit = MutableStateFlow(false)
+    val canRememberTemperatureUnit: StateFlow<Boolean> = _canRememberTemperatureUnit.asStateFlow()
+
+    /**
+     * The manually saved fallback for the active controller, or null when none exists.
+     * Lets the UI distinguish "remembered" from "session-only differs from remembered".
+     */
+    private val _savedTemperatureUnit = MutableStateFlow<TemperatureUnit?>(null)
+    val savedTemperatureUnit: StateFlow<TemperatureUnit?> = _savedTemperatureUnit.asStateFlow()
+
     data class PendingHeatConfirmation(
         val bodyId: BodyId,
         val temperature: Temperature,
@@ -130,6 +158,8 @@ class SiteSession(
 
     init {
         settings.clearSensitiveConnectionKeys()
+        // Idempotent: purge legacy Phase 1.5 target-derived temperature-unit keys.
+        settings.migrateLegacyControllerTempUnitKeys()
     }
 
     fun isClosed(): Boolean = closed.get()
@@ -244,8 +274,13 @@ class SiteSession(
         _lastReject.value = null
         _canRetryConnection.value = false
         consecutiveRefreshFailures = 0
-        // New target starts a new unit context (do not inherit prior system's unit).
+        // New target: clear in-memory fallback and identity. The controller's own
+        // identity (and any saved fallback for it) is only learned after the
+        // controller reports its ID — never derived from the connection target.
         confirmedTemperatureUnit.set(null)
+        activeControllerIdentity.set(null)
+        _canRememberTemperatureUnit.value = false
+        _savedTemperatureUnit.value = null
         activeTargetRef.set(target)
         activeFactoryRef.set(factory)
         _connection.value = ConnectionStatus.Connecting
@@ -256,7 +291,7 @@ class SiteSession(
             instrumentation.onConnectCall()
             newAdapter.connect(target)
             var snap = newAdapter.snapshot.value ?: newAdapter.refresh()
-            snap = applyConfirmedUnitIfPresent(newAdapter, snap)
+            snap = reconcileEffectiveTemperatureUnit(newAdapter, snap, gen)
             if (!tryInstallAdapter(gen, target, newAdapter, snap)) {
                 cleanup.scheduleDisconnect(newAdapter)
                 if (closed.get()) {
@@ -285,18 +320,86 @@ class SiteSession(
         }
     }
 
-    fun confirmSessionTemperatureUnit(unit: TemperatureUnit) {
-        if (closed.get()) return
-        if (unit == TemperatureUnit.UNKNOWN) return
+    /**
+     * User confirmation of a fallback temperature scale.
+     *
+     * Applied to the current session when accepted. **Persisted only when** the
+     * controller has not reported a unit itself, a controller-reported preference
+     * identity exists, and the value differs from what is already stored (see
+     * [ControllerTempUnitStore.save]). Controller-/adapter-reported units are never
+     * overridden and never written to preferences.
+     *
+     * @return true when the confirmation was applied; false when it was rejected
+     * (closed session, UNKNOWN unit, or an authoritative unit already in effect) —
+     * callers must not report success for a rejected confirmation.
+     */
+    fun confirmSessionTemperatureUnit(unit: TemperatureUnit): Boolean {
+        if (closed.get()) return false
+        if (unit == TemperatureUnit.UNKNOWN) return false
+        // Never override an authoritative unit (controller-reported or simulator profile).
+        val current = _site.value
+        if (current?.temperatureUnitSource == TemperatureUnitSource.CONTROLLER ||
+            current?.temperatureUnitSource == TemperatureUnitSource.ADAPTER
+        ) {
+            return false
+        }
         confirmedTemperatureUnit.set(unit)
         val a = adapterRef.get()
-        if (a is ScreenLogicAdapter) {
-            a.confirmTemperatureUnit(unit)
+        applyFallbackToAdapter(a, unit)
+        _site.value = current?.withConfirmedUnit(unit, TemperatureUnitSource.SAVED_OR_SESSION)
+            ?: a?.snapshot?.value
+        // Persist only under a controller-reported identity. Without one, the
+        // confirmation is session-only and nothing is written.
+        activeControllerIdentity.get()?.let { identity ->
+            ControllerTempUnitStore.save(settings, identity, unit)
+            _savedTemperatureUnit.value = unit
         }
-        _site.value = _site.value?.withConfirmedUnit(unit)
+        return true
+    }
+
+    /**
+     * Clears the **saved fallback** preference for the active controller and the
+     * in-memory session fallback. Does **not** erase a controller-reported unit on
+     * the live snapshot — and because polling never writes preferences, the cleared
+     * value stays cleared through refreshes, reconnects, and process restarts.
+     */
+    fun forgetSavedTemperatureUnit() {
+        if (closed.get()) return
+        activeControllerIdentity.get()?.let { identity ->
+            ControllerTempUnitStore.clear(settings, identity)
+        }
+        _savedTemperatureUnit.value = null
+        confirmedTemperatureUnit.set(null)
+        val a = adapterRef.get()
+        if (a is ScreenLogicAdapter) {
+            a.clearFallbackTemperatureUnit()
+            // Prefer adapter snapshot (still has controller unit if reported).
+            _site.value = a.snapshot.value
+        } else if (_site.value?.temperatureUnitSource == TemperatureUnitSource.CONTROLLER ||
+            _site.value?.temperatureUnitSource == TemperatureUnitSource.ADAPTER
+        ) {
+            // Keep authoritative unit
+        } else {
+            _site.value = _site.value?.withConfirmedUnit(
+                TemperatureUnit.UNKNOWN,
+                TemperatureUnitSource.UNKNOWN
+            )
+        }
     }
 
     fun sessionConfirmedTemperatureUnit(): TemperatureUnit? = confirmedTemperatureUnit.get()
+
+    fun hasSavedTemperatureUnitForActiveController(): Boolean {
+        val identity = activeControllerIdentity.get() ?: return false
+        return ControllerTempUnitStore.load(settings, identity) != null
+    }
+
+    /** True when confirmations can be remembered (controller reported an identity). */
+    fun canRememberTemperatureUnitForActiveController(): Boolean =
+        activeControllerIdentity.get() != null
+
+    @VisibleForTesting
+    fun activeControllerIdentityForTest(): String? = activeControllerIdentity.get()
 
     /**
      * Invalidates the current generation, cancels reconnect/retry, stops poll,
@@ -375,11 +478,12 @@ class SiteSession(
 
     suspend fun refreshNow() {
         if (closed.get()) return
+        val gen = connectionGeneration.get()
         val a = adapterRef.get() ?: return
         try {
             val snap = a.refresh()
             if (closed.get()) return
-            _site.value = applyConfirmedUnitIfPresent(a, snap)
+            _site.value = reconcileEffectiveTemperatureUnit(a, snap, gen)
             consecutiveRefreshFailures = 0
             _connection.value = a.connection.value
         } catch (e: Exception) {
@@ -481,8 +585,9 @@ class SiteSession(
         }
         if (a != null && _connection.value.isLiveConnected && !closed.get()) {
             try {
+                val gen = connectionGeneration.get()
                 val snap = a.snapshot.value ?: a.refresh()
-                _site.value = applyConfirmedUnitIfPresent(a, snap)
+                _site.value = reconcileEffectiveTemperatureUnit(a, snap, gen)
                 _connection.value = a.connection.value
             } catch (_: Exception) {
             }
@@ -504,7 +609,7 @@ class SiteSession(
                         val a = adapterRef.get() ?: continue
                         val snap = a.refresh()
                         if (closed.get() || connectionGeneration.get() != forGeneration) break
-                        _site.value = applyConfirmedUnitIfPresent(a, snap)
+                        _site.value = reconcileEffectiveTemperatureUnit(a, snap, forGeneration)
                         consecutiveRefreshFailures = 0
                         _connection.value = a.connection.value
                     } catch (e: Exception) {
@@ -608,10 +713,11 @@ class SiteSession(
             instrumentation.onAdapterCreated()
             val fresh = factory()
             try {
+                applyFallbackToAdapter(fresh, confirmedTemperatureUnit.get())
                 instrumentation.onConnectCall()
                 fresh.connect(target)
                 var snap = fresh.snapshot.value ?: fresh.refresh()
-                snap = applyConfirmedUnitIfPresent(fresh, snap)
+                snap = reconcileEffectiveTemperatureUnit(fresh, snap, generation)
                 if (!tryInstallAdapter(generation, target, fresh, snap)) {
                     cleanup.scheduleDisconnect(fresh)
                     return false
@@ -668,21 +774,93 @@ class SiteSession(
         }
     }
 
-    private fun applyConfirmedUnitIfPresent(
+    /**
+     * Effective unit precedence:
+     * 1. Controller-reported / adapter-declared unit already on [snap]
+     * 2. Saved or session fallback ([confirmedTemperatureUnit])
+     * 3. UNKNOWN (heat commands stay blocked)
+     *
+     * This runs on every connect/poll/refresh and therefore **never writes
+     * preferences**: controller-reported units are authoritative on their own and
+     * are not persisted; a saved fallback is only ever written by an explicit user
+     * confirmation. This is what keeps "Forget" forgotten across polling,
+     * refresh, reconnect, and process restarts.
+     */
+    private fun reconcileEffectiveTemperatureUnit(
         adapter: PoolSystemAdapter,
-        snap: SiteSnapshot
+        snap: SiteSnapshot,
+        expectedGeneration: Int
     ): SiteSnapshot {
-        val unit = confirmedTemperatureUnit.get() ?: return snap
-        if (adapter is ScreenLogicAdapter) {
-            adapter.confirmTemperatureUnit(unit)
+        updateControllerIdentity(adapter, expectedGeneration)
+        when (snap.temperatureUnitSource) {
+            TemperatureUnitSource.CONTROLLER,
+            TemperatureUnitSource.ADAPTER -> return snap // authoritative — never persisted
+            TemperatureUnitSource.SAVED_OR_SESSION,
+            TemperatureUnitSource.UNKNOWN -> Unit // may still need the fallback below
         }
-        return snap.withConfirmedUnit(unit)
+
+        if (snap.temperatureUnit != TemperatureUnit.UNKNOWN &&
+            snap.temperatureUnitSource == TemperatureUnitSource.SAVED_OR_SESSION
+        ) {
+            return snap
+        }
+
+        val fallback = confirmedTemperatureUnit.get() ?: return snap
+        if (fallback == TemperatureUnit.UNKNOWN) return snap
+        applyFallbackToAdapter(adapter, fallback)
+        return snap.withConfirmedUnit(fallback, TemperatureUnitSource.SAVED_OR_SESSION)
+    }
+
+    /**
+     * Learn the controller-reported preference identity once the adapter can
+     * provide it (post-CTRLCONFIG). Read-only against preferences; never writes.
+     *
+     * Guarded by [expectedGeneration]: a superseded connect attempt (user already
+     * started connecting elsewhere) resumes after its handshake and must not
+     * contaminate the newer session's identity, fallback, or UI flags.
+     *
+     * On the first identity of a session, restore that controller's saved fallback
+     * unless the user already confirmed a unit. If the identity *changes*
+     * mid-session (reconnect reached a different physical controller), the previous
+     * controller's fallback must not leak onto it — adopt the new controller's own
+     * saved value, or none.
+     */
+    private fun updateControllerIdentity(adapter: PoolSystemAdapter, expectedGeneration: Int) {
+        if (closed.get() || connectionGeneration.get() != expectedGeneration) return
+        val identity =
+            (adapter as? ControllerPreferenceIdentityProvider)?.controllerPreferenceIdentity()
+                ?: return
+        val previous = activeControllerIdentity.get()
+        if (identity == previous) return
+        activeControllerIdentity.set(identity)
+        _canRememberTemperatureUnit.value = true
+        val saved = ControllerTempUnitStore.load(settings, identity)
+        _savedTemperatureUnit.value = saved
+        if (previous != null) {
+            // Controller switch mid-session: drop the old controller's fallback.
+            confirmedTemperatureUnit.set(saved)
+            applyFallbackToAdapter(adapter, saved ?: TemperatureUnit.UNKNOWN)
+        } else if (saved != null && confirmedTemperatureUnit.get() == null) {
+            // First identity: restore unless the user already confirmed this session.
+            confirmedTemperatureUnit.set(saved)
+        }
+    }
+
+    private fun applyFallbackToAdapter(adapter: PoolSystemAdapter?, unit: TemperatureUnit?) {
+        if (adapter == null || unit == null) return
+        if (adapter is ScreenLogicAdapter) {
+            adapter.setFallbackTemperatureUnit(unit)
+        }
     }
 
     private fun clearCredentialsSync() {
         activeTargetRef.set(null)
         activeFactoryRef.set(null)
         confirmedTemperatureUnit.set(null)
+        activeControllerIdentity.set(null)
+        _canRememberTemperatureUnit.value = false
+        _savedTemperatureUnit.value = null
+        // Preference store retains per-controller unit; do not wipe it on disconnect.
     }
 
     private fun invalidateGeneration(): Int = connectionGeneration.incrementAndGet()
