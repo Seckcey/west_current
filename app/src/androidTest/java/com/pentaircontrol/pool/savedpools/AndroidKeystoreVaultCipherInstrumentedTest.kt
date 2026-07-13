@@ -6,6 +6,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -16,8 +17,8 @@ import org.junit.runner.RunWith
  * Real Android Keystore suite for saved-pools vault cipher.
  * Run on emulator/device (Frankie or CI with Android runtime).
  *
- * Covers: alias create, encrypt/decrypt round trip, deletion, missing alias,
- * tampered ciphertext → AUTH_TAG_FAILURE.
+ * Exercises the corrected path: encrypt init without caller IV,
+ * Keystore-generated IV packed into WCAE envelope, decrypt with stored IV.
  */
 @RunWith(AndroidJUnit4::class)
 @SmallTest
@@ -38,12 +39,29 @@ class AndroidKeystoreVaultCipherInstrumentedTest {
     }
 
     @Test
-    fun create_encrypt_decrypt_roundTrip() {
+    fun create_encrypt_decrypt_roundTrip_usesKeystoreGeneratedIv() {
         val plain = "round-trip-payload".toByteArray()
         val env = cipher.encrypt(plain)
+        // Envelope must contain a 12-byte IV produced by Keystore (not caller-provided)
+        val iv = AesGcmVaultEnvelope.ivFromEnvelope(env)
+        assertEquals(AesGcmVaultEnvelope.IV_LENGTH, iv.size)
         val out = cipher.decrypt(env)
         assertArrayEquals(plain, out)
         assertTrue(cipher.keyExists())
+    }
+
+    @Test
+    fun samePlaintext_encryptedTwice_differentIvAndCiphertext() {
+        val plain = "same-secret".toByteArray()
+        val a = cipher.encrypt(plain)
+        val b = cipher.encrypt(plain)
+        assertFalse(a.contentEquals(b))
+        assertFalse(
+            AesGcmVaultEnvelope.ivFromEnvelope(a)
+                .contentEquals(AesGcmVaultEnvelope.ivFromEnvelope(b))
+        )
+        assertArrayEquals(plain, cipher.decrypt(a))
+        assertArrayEquals(plain, cipher.decrypt(b))
     }
 
     @Test
@@ -64,7 +82,6 @@ class AndroidKeystoreVaultCipherInstrumentedTest {
     fun missingAlias_decrypt_isKeystoreMissing() {
         assertFalse(cipher.keyExists())
         try {
-            // minimal fake envelope — decrypt fails at key lookup first
             cipher.decrypt(ByteArray(40) { 1 })
             fail("expected")
         } catch (e: VaultException) {
@@ -86,5 +103,16 @@ class AndroidKeystoreVaultCipherInstrumentedTest {
         } catch (e: VaultException) {
             assertEquals(VaultHealth.AUTH_TAG_FAILURE, e.health)
         }
+    }
+
+    @Test
+    fun encrypt_doesNotUseCallerIvPath() {
+        // Structural: after encrypt, envelope IV is present and decrypt works.
+        // Caller-provided IV encrypt is not used by AndroidKeystoreVaultCipher.
+        val env = cipher.encrypt("no-caller-iv".toByteArray())
+        val parsed = AesGcmVaultEnvelope.parse(env)
+        assertNotNull(parsed.iv)
+        assertEquals(12, parsed.iv.size)
+        assertArrayEquals("no-caller-iv".toByteArray(), cipher.decrypt(env))
     }
 }

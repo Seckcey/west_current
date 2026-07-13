@@ -7,15 +7,20 @@ import android.security.keystore.KeyProperties
 import java.security.KeyStore
 import java.security.ProviderException
 import java.security.UnrecoverableKeyException
+import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * AES-256-GCM vault cipher using the Android Keystore.
  *
  * Alias: [KEY_ALIAS]
- * Uses normal Android Keystore placement (StrongBox not blindly attempted).
+ * Randomized encryption is **required** — the Keystore generates the encryption IV.
+ * Encryption must call `cipher.init(ENCRYPT_MODE, key)` without a caller IV, then
+ * read `cipher.iv` and pack it into the WCAE envelope.
+ *
  * Key material never leaves the Keystore; never hard-coded.
  * Keystore operations must not run on the main thread (callers use Dispatchers.IO).
  */
@@ -26,7 +31,7 @@ class AndroidKeystoreVaultCipher(
     override fun encrypt(plaintext: ByteArray): ByteArray {
         return try {
             val key = getOrCreateKey()
-            AesGcmVaultEnvelope.encrypt(key, plaintext)
+            encryptWithKeystoreGeneratedIv(key, plaintext)
         } catch (e: VaultException) {
             throw e
         } catch (e: Exception) {
@@ -38,12 +43,44 @@ class AndroidKeystoreVaultCipher(
         return try {
             val key = getExistingKey()
                 ?: throw VaultException(VaultHealth.KEYSTORE_MISSING, "Keystore key missing")
+            // Decrypt supplies the stored IV from the envelope via GCMParameterSpec.
             AesGcmVaultEnvelope.decrypt(key, envelope)
         } catch (e: VaultException) {
             throw e
         } catch (e: Exception) {
             throw mapKeyOrCryptoFailure(e, encrypting = false)
         }
+    }
+
+    /**
+     * Android Keystore encryption path:
+     * 1. Cipher AES/GCM/NoPadding
+     * 2. init(ENCRYPT_MODE, key) — **no** caller IV
+     * 3. AAD
+     * 4. doFinal
+     * 5. retrieve cipher.iv, validate length, pack envelope
+     *
+     * Never falls back to software encryption or plaintext.
+     */
+    private fun encryptWithKeystoreGeneratedIv(key: SecretKey, plaintext: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        // Critical: do not pass GCMParameterSpec on encrypt — Keystore rejects
+        // caller IVs when setRandomizedEncryptionRequired(true).
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        cipher.updateAAD(AesGcmVaultEnvelope.AAD_STRING.toByteArray(Charsets.UTF_8))
+        val ciphertext = cipher.doFinal(plaintext)
+        val iv = cipher.iv
+            ?: throw VaultException(
+                VaultHealth.LOCKED_OR_UNAVAILABLE,
+                "Keystore did not return an encryption IV"
+            )
+        if (iv.size != AesGcmVaultEnvelope.IV_LENGTH) {
+            throw VaultException(
+                VaultHealth.LOCKED_OR_UNAVAILABLE,
+                "Keystore IV length unsupported"
+            )
+        }
+        return AesGcmVaultEnvelope.pack(iv, ciphertext)
     }
 
     /**
@@ -124,6 +161,7 @@ class AndroidKeystoreVaultCipher(
         getExistingKey()?.let { return it }
         // Normal Android Keystore placement — sufficient for this threat model.
         // Do not blindly try StrongBox and catch every exception.
+        // Do not setRandomizedEncryptionRequired(false).
         return generateKey()
     }
 
@@ -161,7 +199,6 @@ class AndroidKeystoreVaultCipher(
      * Genuine GCM tag failures from doFinal → AUTH_TAG_FAILURE.
      */
     private fun mapKeyOrCryptoFailure(e: Exception, encrypting: Boolean): VaultException {
-        // Envelope parser already throws typed VaultException for schema/magic.
         if (e is VaultException) return e
         val msg = e.message.orEmpty()
         return when {
@@ -170,8 +207,8 @@ class AndroidKeystoreVaultCipher(
                 VaultException(VaultHealth.KEY_INVALIDATED, "Keystore key invalidated", e)
             e is ProviderException ||
                 msg.contains("KeyStore is not available", ignoreCase = true) ||
-                msg.contains("not initialized", ignoreCase = true) &&
-                msg.contains("KeyStore", ignoreCase = true) ->
+                (msg.contains("not initialized", ignoreCase = true) &&
+                    msg.contains("KeyStore", ignoreCase = true)) ->
                 VaultException(VaultHealth.LOCKED_OR_UNAVAILABLE, "Keystore unavailable", e)
             !encrypting && (
                 e is javax.crypto.AEADBadTagException ||

@@ -112,6 +112,28 @@ AAD: "WestCurrentSavedPools:v1"
 
 Random IV per write; never reused by the writer. Max envelope 600_000 bytes (checked before full allocation on read).
 
+### Android Keystore IV generation (device fix)
+
+Keys use `setRandomizedEncryptionRequired(true)`. Android Keystore **rejects**
+caller-provided IVs on encrypt (`cipher.init(ENCRYPT_MODE, key, GCMParameterSpec(...))`).
+
+Correct production path (`AndroidKeystoreVaultCipher`):
+
+1. `Cipher.getInstance("AES/GCM/NoPadding")`
+2. `cipher.init(Cipher.ENCRYPT_MODE, key)` — **no** caller IV
+3. Apply AAD
+4. `doFinal(plaintext)`
+5. `val iv = cipher.iv` — validate non-null and 12 bytes
+6. Pack IV + ciphertext into the WCAE envelope via `AesGcmVaultEnvelope.pack`
+
+Decrypt continues to supply the **stored** IV through `GCMParameterSpec`.
+
+JVM/unit tests use `SecretKeyVaultCipher` / `encryptWithCallerIv` (software AES allows
+caller IVs). Envelope pack/parse is platform-neutral and shared.
+
+Physical failure before this fix: remote connect succeeded with Save enabled, but the
+app showed “Connected, but the pool could not be saved securely on this phone.”
+
 ---
 
 ## 5. Secure storage path
