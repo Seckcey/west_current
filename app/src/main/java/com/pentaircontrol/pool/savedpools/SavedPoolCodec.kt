@@ -24,47 +24,51 @@ object SavedPoolCodec {
         require(profiles.size <= MAX_PROFILES) { "Too many profiles" }
         val ids = profiles.map { it.id.value }.toSet()
         require(ids.size == profiles.size) { "Duplicate profile ids" }
-        val baos = ByteArrayOutputStream()
-        DataOutputStream(baos).use { out ->
-            out.writeBytes(MAGIC)
-            out.writeShort(SCHEMA_VERSION)
-            out.writeInt(profiles.size)
-            for (p in profiles) {
-                writeString(out, p.id.value)
-                writeString(out, p.displayName)
-                writeString(out, p.adapterId)
-                writeString(out, p.controllerIdentity ?: "")
-                out.writeLong(p.createdAtMs)
-                out.writeLong(p.lastSuccessAtMs)
-                out.writeUTF(p.preferredRoute.name)
-                out.writeBoolean(p.isPreferred)
-                out.writeInt(p.routes.size)
-                for (r in p.routes) {
-                    when (r) {
-                        is SavedRoute.ScreenLogicRemote -> {
-                            out.writeUTF("sl_remote")
-                            writeString(out, r.systemCode)
-                            writeString(out, r.password ?: "")
-                            out.writeBoolean(r.passwordRequired)
-                            out.writeBoolean(r.blankPasswordSucceeded)
-                        }
-                        is SavedRoute.ScreenLogicLocal -> {
-                            out.writeUTF("sl_local")
-                            writeString(out, r.address)
-                            out.writeInt(r.port)
-                            writeString(out, r.gatewayLabel)
-                            writeString(out, r.password ?: "")
-                            out.writeBoolean(r.passwordRequired)
-                            out.writeBoolean(r.blankPasswordSucceeded)
-                            writeString(out, r.controllerIdentity ?: "")
+        val baos = ZeroingByteArrayOutputStream()
+        try {
+            DataOutputStream(baos).use { out ->
+                out.writeBytes(MAGIC)
+                out.writeShort(SCHEMA_VERSION)
+                out.writeInt(profiles.size)
+                for (p in profiles) {
+                    writeString(out, p.id.value)
+                    writeString(out, p.displayName)
+                    writeString(out, p.adapterId)
+                    writeString(out, p.controllerIdentity ?: "")
+                    out.writeLong(p.createdAtMs)
+                    out.writeLong(p.lastSuccessAtMs)
+                    out.writeUTF(p.preferredRoute.name)
+                    out.writeBoolean(p.isPreferred)
+                    out.writeInt(p.routes.size)
+                    for (r in p.routes) {
+                        when (r) {
+                            is SavedRoute.ScreenLogicRemote -> {
+                                out.writeUTF("sl_remote")
+                                writeString(out, r.systemCode)
+                                writeString(out, r.password ?: "")
+                                out.writeBoolean(r.passwordRequired)
+                                out.writeBoolean(r.blankPasswordSucceeded)
+                            }
+                            is SavedRoute.ScreenLogicLocal -> {
+                                out.writeUTF("sl_local")
+                                writeString(out, r.address)
+                                out.writeInt(r.port)
+                                writeString(out, r.gatewayLabel)
+                                writeString(out, r.password ?: "")
+                                out.writeBoolean(r.passwordRequired)
+                                out.writeBoolean(r.blankPasswordSucceeded)
+                                writeString(out, r.controllerIdentity ?: "")
+                            }
                         }
                     }
                 }
             }
+            val bytes = baos.toByteArray()
+            require(bytes.size <= MAX_PAYLOAD) { "Payload too large" }
+            return bytes
+        } finally {
+            baos.zero()
         }
-        val bytes = baos.toByteArray()
-        require(bytes.size <= MAX_PAYLOAD) { "Payload too large" }
-        return bytes
     }
 
     fun decode(bytes: ByteArray): List<SavedPoolProfile> {
@@ -175,9 +179,14 @@ object SavedPoolCodec {
 
     private fun writeString(out: DataOutputStream, value: String) {
         val raw = value.toByteArray(StandardCharsets.UTF_8)
-        require(raw.size <= MAX_STRING) { "String too long" }
-        out.writeInt(raw.size)
-        out.write(raw)
+        try {
+            require(raw.size <= MAX_STRING) { "String too long" }
+            out.writeInt(raw.size)
+            out.write(raw)
+        } finally {
+            // Best-effort: system codes / passwords / addresses may be in this buffer.
+            raw.fill(0)
+        }
     }
 
     private fun readString(inp: DataInputStream): String {
@@ -186,7 +195,23 @@ object SavedPoolCodec {
             throw VaultException(VaultHealth.CORRUPT, "Invalid string length")
         }
         val raw = ByteArray(len)
-        inp.readFully(raw)
-        return String(raw, StandardCharsets.UTF_8)
+        try {
+            inp.readFully(raw)
+            return String(raw, StandardCharsets.UTF_8)
+        } finally {
+            // Best-effort zero of UTF-8 intermediate. Immutable JVM String cannot be zeroed.
+            raw.fill(0)
+        }
+    }
+
+    /**
+     * [ByteArrayOutputStream] whose internal buffer can be wiped after [toByteArray].
+     * Does not make immutable Strings zeroable — only intermediate byte buffers.
+     */
+    class ZeroingByteArrayOutputStream : ByteArrayOutputStream() {
+        fun zero() {
+            buf.fill(0)
+            count = 0
+        }
     }
 }

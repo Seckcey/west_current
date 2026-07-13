@@ -1,8 +1,9 @@
-# Phase 1.6 / 1.6.1 — Saved Pools and Secure Reconnect
+# Phase 1.6 / 1.6.1 / 1.6.2 — Saved Pools and Secure Reconnect
 
 **Product:** WestCurrent by 8 West Ventures, LLC  
 **Scope:** Securely save successfully connected pool systems and reconnect later.  
 **1.6.1:** Vault lifetime, AtomicFile, connection-attempt ownership, pre-install identity, password lifecycle, provisional upgrade, capacity, preferred flag, local DHCP recovery, Keystore health.  
+**1.6.2:** Password replacement context, merge password preservation, session expected-identity for reconnect/retry, missing-candidate-identity rejection, provisional merge fix, owned local-recovery discovery, local-only DHCP recovery, route-specific password management, AtomicFile recovery-safe read, Keystore mapping completion, intermediate plaintext zeroing.  
 **Not in scope:** Pool-equipment features, auto-connect on launch, biometric unlock, cloud sync, Fable UI polish.
 
 Fable did **not** implement security or architecture for this sprint.
@@ -170,16 +171,17 @@ Default max 40 profiles. New profiles at limit → `ProfileLimitReached` (no sil
 
 Decrypt system code only when connecting; existing ScreenLogic remote flow; password only if remembered; else password-only prompt; auth failure keeps profile; password update only after success.
 
-### Local reconnect + DHCP recovery (1.6.1)
+### Local reconnect + DHCP recovery (1.6.1 / 1.6.2)
 
 1. Try last-known address once  
 2. Pre-install identity validation when expected identity known  
-3. On failure: keep profile; offer **Find on Wi‑Fi** (user-initiated discovery only)  
-4. Present gateways for user selection — no auto-login to every device  
-5. Connect selected gateway as private candidate  
-6. Validate identity before install  
-7. Update encrypted local address only after successful validation  
-8. Missing identity: do not silently replace route with unrelated device  
+3. On **local reachability** failure only: keep profile; offer **Find on Wi‑Fi**  
+4. Remote failures never start local recovery  
+5. Discovery is owned by a cancellable job + request epoch; quiet discovery does not publish global Connecting  
+6. Stale discovery exits without publishing gateways  
+7. User selects gateway; private candidate + identity check  
+8. Update encrypted address only after successful validation  
+9. UI messages sanitized (no raw addresses / exception text)  
 
 ---
 
@@ -268,7 +270,9 @@ Secret-bearing types use redacted `toString()`. Diagnostics: profile id, adapter
 
 ## 15. Tests
 
-Categories: serialization, encryption envelope, repository (no-cache, password, provisional, capacity, prefer), connection behavior, atomic crash recovery, attempt ownership / races, pre-install identity, security/backup, Compose source guard.
+Categories: serialization, encryption envelope, repository (no-cache, password, provisional, capacity, prefer), connection behavior, atomic crash recovery, attempt ownership / races, pre-install identity, security/backup, Compose source guard, **1.6.2** replacement context, merge preserve, expected-identity reconnect, missing-identity reject, local-only recovery, route-specific passwords, deterministic A/B save.
+
+**Android instrumentation** (`androidTest`): `AndroidKeystoreVaultCipherInstrumentedTest` — alias create, round trip, delete, missing alias, tampered ciphertext. Run on emulator/device when available.
 
 Existing Phase 1.x tests remain green.
 

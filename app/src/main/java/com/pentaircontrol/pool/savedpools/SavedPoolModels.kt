@@ -27,15 +27,22 @@ class SavedPoolSummary(
     val hasRemoteRoute: Boolean,
     /** Explicit user-preferred recent entry — not derived from last-success time. */
     val isPreferred: Boolean,
+    /** Preferred route for reconnect; non-secret. */
+    val preferredRouteKind: SavedRouteKind,
     /**
-     * Non-secret password status for Settings:
-     * REMEMBERED / REQUIRED / NOT_NEEDED
+     * Preferred-route password status (legacy convenience for Recent Pools).
+     * Settings should use [remotePasswordStatus] / [localPasswordStatus].
      */
-    val passwordStatus: PasswordStatus
+    val passwordStatus: PasswordStatus,
+    /** Non-secret remote route password status, or null if no remote route. */
+    val remotePasswordStatus: PasswordStatus?,
+    /** Non-secret local route password status, or null if no local route. */
+    val localPasswordStatus: PasswordStatus?
 ) {
     override fun toString(): String =
         "SavedPoolSummary(id=$id, name=$displayName, route=$routeKindLabel, " +
-            "passwordStatus=$passwordStatus, ready=$readyToConnect, preferred=$isPreferred)"
+            "passwordStatus=$passwordStatus, remote=$remotePasswordStatus, " +
+            "local=$localPasswordStatus, ready=$readyToConnect, preferred=$isPreferred)"
 }
 
 enum class PasswordStatus {

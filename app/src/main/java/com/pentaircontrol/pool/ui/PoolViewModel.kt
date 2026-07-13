@@ -4,7 +4,6 @@ import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicAdapter
 import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicLocalTarget
 import com.pentaircontrol.pool.adapter.screenlogic.ScreenLogicRemoteTarget
 import com.pentaircontrol.pool.domain.BodyId
@@ -20,6 +19,7 @@ import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.savedpools.ConnectSaveOptions
 import com.pentaircontrol.pool.savedpools.LocalRecoveryState
+import com.pentaircontrol.pool.savedpools.PasswordPromptReason
 import com.pentaircontrol.pool.savedpools.PasswordSaveDecision
 import com.pentaircontrol.pool.savedpools.SaveProfileResult
 import com.pentaircontrol.pool.savedpools.SavedPoolConnectionResult
@@ -75,6 +75,7 @@ class PoolViewModel(
 
     private val connectionRequestEpoch = AtomicInteger(0)
     private var activeConnectionJob: Job? = null
+    private var localRecoveryJob: Job? = null
 
     private val _appearance = MutableStateFlow(
         AppearanceMode.fromStorage(preferences.getString(AppPreferencesStore.KEY_APPEARANCE))
@@ -141,6 +142,7 @@ class PoolViewModel(
     /** Begin a new user connection request; invalidates all prior request epochs. */
     private fun beginConnectionRequest(): Int {
         activeConnectionJob?.cancel()
+        localRecoveryJob?.cancel()
         val epoch = connectionRequestEpoch.incrementAndGet()
         _passwordPrompt.value = null
         return epoch
@@ -197,7 +199,7 @@ class PoolViewModel(
                         gateway = gateway,
                         password = password,
                         controllerIdentity = identity,
-                        passwordDecision = SavedPoolDraftFactory.decisionForNewProfile(
+                        passwordDecision = SavedPoolDraftFactory.decisionForConnection(
                             save.rememberPassword, password.isEmpty()
                         )
                     )
@@ -243,7 +245,7 @@ class PoolViewModel(
                         password = password,
                         displayName = "Remote pool",
                         controllerIdentity = identity,
-                        passwordDecision = SavedPoolDraftFactory.decisionForNewProfile(
+                        passwordDecision = SavedPoolDraftFactory.decisionForConnection(
                             save.rememberPassword, password.isEmpty()
                         )
                     )
@@ -280,12 +282,23 @@ class PoolViewModel(
                         profileId = load.profileId,
                         displayName = load.displayName,
                         routeKind = load.routeKind,
-                        replacingFailedStoredPassword = load.replacingFailedStoredPassword,
+                        reason = if (load.replacingFailedStoredPassword) {
+                            PasswordPromptReason.REPLACE_REJECTED_STORED_PASSWORD
+                        } else {
+                            PasswordPromptReason.MISSING_PASSWORD
+                        },
                         requestEpoch = epoch
                     )
                 }
                 is SavedPoolConnectionResult.Ready -> {
-                    completeSavedConnect(epoch, repo, load, passwordOverride = null, rememberPassword = false)
+                    completeSavedConnect(
+                        epoch = epoch,
+                        repo = repo,
+                        ready = load,
+                        passwordOverride = null,
+                        rememberPassword = false,
+                        promptReason = PasswordPromptReason.MISSING_PASSWORD
+                    )
                 }
                 is SavedPoolConnectionResult.VaultUnavailable -> {
                     _savedPoolsState.value = SavedPoolsListState.Unreadable(load.health)
@@ -296,8 +309,8 @@ class PoolViewModel(
                     refreshSavedPools()
                 }
                 is SavedPoolConnectionResult.Failure -> {
-                    // Saved local address may have failed — offer recovery if local.
-                    maybeStartLocalRecovery(profileId, load.message)
+                    // loadConnection failures are vault/route prep, not live reachability.
+                    _statusMessage.value = load.message
                 }
                 is SavedPoolConnectionResult.IdentityMismatch -> {
                     _statusMessage.value = load.message
@@ -310,7 +323,8 @@ class PoolViewModel(
         profileId: SavedPoolId,
         password: String,
         rememberPassword: Boolean = false,
-        promptEpoch: Int? = null
+        promptEpoch: Int? = null,
+        reason: PasswordPromptReason = PasswordPromptReason.MISSING_PASSWORD
     ) {
         val repo = savedPools ?: return
         // Stale password prompt for an older request must not connect.
@@ -318,6 +332,8 @@ class PoolViewModel(
             _passwordPrompt.value = null
             return
         }
+        // Capture replacement context before beginConnectionRequest clears the prompt.
+        val promptReason = reason
         val epoch = beginConnectionRequest()
         activeConnectionJob = viewModelScope.launch {
             if (!isRequestLive(epoch)) return@launch
@@ -334,7 +350,14 @@ class PoolViewModel(
             if (!isRequestLive(epoch)) return@launch
             when (load) {
                 is SavedPoolConnectionResult.Ready -> {
-                    completeSavedConnect(epoch, repo, load, password, rememberPassword)
+                    completeSavedConnect(
+                        epoch = epoch,
+                        repo = repo,
+                        ready = load,
+                        passwordOverride = password,
+                        rememberPassword = rememberPassword,
+                        promptReason = promptReason
+                    )
                 }
                 is SavedPoolConnectionResult.PasswordRequired -> {
                     if (!isRequestLive(epoch)) return@launch
@@ -342,6 +365,7 @@ class PoolViewModel(
                         profileId = load.profileId,
                         displayName = load.displayName,
                         routeKind = load.routeKind,
+                        reason = promptReason,
                         requestEpoch = epoch
                     )
                 }
@@ -440,7 +464,7 @@ class PoolViewModel(
                         password = target.password,
                         displayName = "Remote pool",
                         controllerIdentity = identity,
-                        passwordDecision = SavedPoolDraftFactory.decisionForNewProfile(
+                        passwordDecision = SavedPoolDraftFactory.decisionForConnection(
                             rememberPassword, target.password.isEmpty()
                         )
                     )
@@ -448,7 +472,7 @@ class PoolViewModel(
                         gateway = target.gateway,
                         password = target.password,
                         controllerIdentity = identity,
-                        passwordDecision = SavedPoolDraftFactory.decisionForNewProfile(
+                        passwordDecision = SavedPoolDraftFactory.decisionForConnection(
                             rememberPassword, target.password.isEmpty()
                         )
                     )
@@ -503,18 +527,23 @@ class PoolViewModel(
 
     fun startLocalRecoveryDiscovery(profileId: SavedPoolId) {
         val epoch = connectionRequestEpoch.get()
-        viewModelScope.launch {
+        localRecoveryJob?.cancel()
+        localRecoveryJob = viewModelScope.launch {
+            if (!isRequestLive(epoch)) return@launch
             _localRecovery.value = LocalRecoveryState.Discovering(profileId)
-            try {
-                session.discoverLocal()
+            val found = try {
+                // Quiet discovery: do not publish global Connecting and clobber other work.
+                session.discoverLocalQuiet()
             } catch (_: Exception) {
+                emptyList()
             }
-            if (connectionRequestEpoch.get() != epoch &&
-                _localRecovery.value is LocalRecoveryState.Discovering
+            // Stale discovery must exit without publishing gateways or changing state.
+            if (!isRequestLive(epoch)) return@launch
+            if (_localRecovery.value !is LocalRecoveryState.Discovering &&
+                _localRecovery.value !is LocalRecoveryState.NeedsDiscovery
             ) {
-                // A newer connect superseded — leave recovery idle if still discovering.
+                return@launch
             }
-            val found = session.gateways.value
             _localRecovery.value = if (found.isEmpty()) {
                 LocalRecoveryState.NeedsDiscovery(
                     profileId = profileId,
@@ -596,10 +625,15 @@ class PoolViewModel(
                     refreshSavedPools()
                 }
                 is ConnectionAttemptResult.Rejected -> {
-                    _statusMessage.value =
-                        "That device doesn't match the saved pool. Address not updated."
+                    _statusMessage.value = when (result.code) {
+                        ConnectionAttemptResult.RejectCode.CONTROLLER_IDENTITY_UNAVAILABLE ->
+                            "The controller did not report its identity. Address not updated."
+                        ConnectionAttemptResult.RejectCode.IDENTITY_MISMATCH ->
+                            "That device doesn't match the saved pool. Address not updated."
+                    }
                     _localRecovery.value = LocalRecoveryState.NeedsDiscovery(
-                        profileId, "Identity mismatch — try another device."
+                        profileId,
+                        "Couldn't confirm this is the same pool. Try another device or cancel."
                     )
                 }
                 is ConnectionAttemptResult.Failed -> {
@@ -608,7 +642,7 @@ class PoolViewModel(
                             profileId = profileId,
                             displayName = gateway.displayName,
                             routeKind = SavedRouteKind.SCREENLOGIC_LOCAL,
-                            replacingFailedStoredPassword = true,
+                            reason = PasswordPromptReason.REPLACE_REJECTED_STORED_PASSWORD,
                             requestEpoch = epoch
                         )
                     } else {
@@ -622,6 +656,8 @@ class PoolViewModel(
     }
 
     fun dismissLocalRecovery() {
+        localRecoveryJob?.cancel()
+        localRecoveryJob = null
         _localRecovery.value = LocalRecoveryState.Idle
     }
 
@@ -710,12 +746,12 @@ class PoolViewModel(
         repo: SavedPoolRepository,
         ready: SavedPoolConnectionResult.Ready,
         passwordOverride: String?,
-        rememberPassword: Boolean
+        rememberPassword: Boolean,
+        promptReason: PasswordPromptReason
     ) {
         if (!isRequestLive(epoch)) return
-        val result = session.connectWithFactory(
+        val result = session.connectWithSessionFactory(
             ready.connectionTarget,
-            { ScreenLogicAdapter() },
             ready.expectedControllerIdentity
         )
         if (!isRequestLive(epoch)) return
@@ -730,26 +766,26 @@ class PoolViewModel(
                         )
                         val target = ready.connectionTarget
                         if (target is ScreenLogicLocalTarget) {
-                            repo.updateLocalAddress(
-                                profileId = ready.profileId,
-                                address = target.gateway.address,
-                                port = target.gateway.port,
-                                gatewayLabel = target.gateway.displayName,
-                                controllerIdentity = result.controllerIdentity
-                                    ?: ready.expectedControllerIdentity
-                            )
+                            // Only update address when identity validation allowed install.
+                            if (ready.expectedControllerIdentity == null ||
+                                result.controllerIdentity != null
+                            ) {
+                                repo.updateLocalAddress(
+                                    profileId = ready.profileId,
+                                    address = target.gateway.address,
+                                    port = target.gateway.port,
+                                    gatewayLabel = target.gateway.displayName,
+                                    controllerIdentity = result.controllerIdentity
+                                        ?: ready.expectedControllerIdentity
+                                )
+                            }
                         }
                         if (passwordOverride != null) {
-                            val decision = if (rememberPassword && passwordOverride.isNotEmpty()) {
-                                PasswordSaveDecision.STORE_NEW
-                            } else if (ready.usedStoredPassword && !rememberPassword) {
-                                // Successful replacement with remember off after bad stored password
-                                PasswordSaveDecision.REMOVE_EXISTING
-                            } else if (rememberPassword) {
-                                PasswordSaveDecision.STORE_NEW
-                            } else {
-                                PasswordSaveDecision.PRESERVE_EXISTING
-                            }
+                            val decision = passwordDecisionAfterPrompt(
+                                promptReason = promptReason,
+                                rememberPassword = rememberPassword,
+                                passwordBlank = passwordOverride.isEmpty()
+                            )
                             if (decision != PasswordSaveDecision.PRESERVE_EXISTING) {
                                 repo.applyPasswordDecision(
                                     ready.profileId,
@@ -766,30 +802,91 @@ class PoolViewModel(
                 _localRecovery.value = LocalRecoveryState.Idle
             }
             is ConnectionAttemptResult.Rejected -> {
-                _statusMessage.value =
-                    "That device doesn't match the saved pool. Connection was not kept."
+                when (result.code) {
+                    ConnectionAttemptResult.RejectCode.CONTROLLER_IDENTITY_UNAVAILABLE -> {
+                        _statusMessage.value =
+                            "The controller did not report its identity. Connection was not kept."
+                        if (ready.routeKind == SavedRouteKind.SCREENLOGIC_LOCAL &&
+                            isRequestLive(epoch)
+                        ) {
+                            offerLocalRecovery(ready.profileId, epoch)
+                        }
+                    }
+                    ConnectionAttemptResult.RejectCode.IDENTITY_MISMATCH -> {
+                        _statusMessage.value =
+                            "That device doesn't match the saved pool. Connection was not kept."
+                        if (ready.routeKind == SavedRouteKind.SCREENLOGIC_LOCAL &&
+                            isRequestLive(epoch)
+                        ) {
+                            offerLocalRecovery(ready.profileId, epoch)
+                        }
+                    }
+                }
             }
             is ConnectionAttemptResult.Failed -> {
-                if (result.authenticationRequired && ready.usedStoredPassword) {
-                    // Keep profile and stored password; prompt for replacement only.
-                    _passwordPrompt.value = SavedPoolPasswordPrompt(
-                        profileId = ready.profileId,
-                        displayName = ready.displayName,
-                        routeKind = ready.routeKind,
-                        replacingFailedStoredPassword = true,
-                        requestEpoch = epoch
-                    )
-                    _statusMessage.value = "The saved password wasn't accepted."
-                } else {
-                    maybeStartLocalRecovery(ready.profileId, result.message)
-                    _statusMessage.value =
-                        "Couldn't reconnect to ${ready.displayName}. You can try again or remove it in Settings."
+                val looksLikeAuth = result.authenticationRequired ||
+                    result.message.contains("auth", ignoreCase = true) ||
+                    result.message.contains("password", ignoreCase = true) ||
+                    result.message.contains("sign-in", ignoreCase = true)
+                when {
+                    ready.usedStoredPassword && looksLikeAuth -> {
+                        // Keep profile and old vault password; prompt for replacement only.
+                        // Replacement context is explicit — not inferred from usedStoredPassword on Ready.
+                        _passwordPrompt.value = SavedPoolPasswordPrompt(
+                            profileId = ready.profileId,
+                            displayName = ready.displayName,
+                            routeKind = ready.routeKind,
+                            reason = PasswordPromptReason.REPLACE_REJECTED_STORED_PASSWORD,
+                            requestEpoch = epoch
+                        )
+                        _statusMessage.value = "The saved password wasn't accepted."
+                    }
+                    looksLikeAuth -> {
+                        _passwordPrompt.value = SavedPoolPasswordPrompt(
+                            profileId = ready.profileId,
+                            displayName = ready.displayName,
+                            routeKind = ready.routeKind,
+                            reason = PasswordPromptReason.MISSING_PASSWORD,
+                            requestEpoch = epoch
+                        )
+                        _statusMessage.value = "Sign-in needed."
+                    }
+                    ready.routeKind == SavedRouteKind.SCREENLOGIC_LOCAL && isRequestLive(epoch) -> {
+                        // Reachability failure only for local routes → Find on Wi‑Fi.
+                        offerLocalRecovery(ready.profileId, epoch)
+                        _statusMessage.value =
+                            "Couldn't reconnect to ${ready.displayName}. You can try again or remove it in Settings."
+                    }
+                    else -> {
+                        _statusMessage.value =
+                            "Couldn't reconnect to ${ready.displayName}. You can try again or remove it in Settings."
+                    }
                 }
             }
             is ConnectionAttemptResult.Superseded,
             is ConnectionAttemptResult.Closed -> {
                 // Must not record success or disconnect another profile's session.
             }
+        }
+    }
+
+    /**
+     * Password persistence after a password-prompt connection.
+     * Replacement context is explicit — never inferred from usedStoredPassword on the Ready result.
+     */
+    private fun passwordDecisionAfterPrompt(
+        promptReason: PasswordPromptReason,
+        rememberPassword: Boolean,
+        passwordBlank: Boolean
+    ): PasswordSaveDecision = when (promptReason) {
+        PasswordPromptReason.MISSING_PASSWORD -> {
+            if (rememberPassword && !passwordBlank) PasswordSaveDecision.STORE_NEW
+            else if (rememberPassword && passwordBlank) PasswordSaveDecision.STORE_NEW
+            else PasswordSaveDecision.PRESERVE_EXISTING // keeps password-required / no store
+        }
+        PasswordPromptReason.REPLACE_REJECTED_STORED_PASSWORD -> {
+            if (rememberPassword && !passwordBlank) PasswordSaveDecision.STORE_NEW
+            else PasswordSaveDecision.REMOVE_EXISTING // known-bad removed so next attempt prompts
         }
     }
 
@@ -841,11 +938,15 @@ class PoolViewModel(
         }
     }
 
-    private fun maybeStartLocalRecovery(profileId: SavedPoolId, message: String?) {
-        // Offer Find on Wi-Fi after local route failure — non-secret UI state only.
+    /**
+     * Local reachability recovery only. Never activated for remote failures or auth failures.
+     * Message is sanitized — no raw addresses or exception text.
+     */
+    private fun offerLocalRecovery(profileId: SavedPoolId, epoch: Int) {
+        if (!isRequestLive(epoch)) return
         _localRecovery.value = LocalRecoveryState.NeedsDiscovery(
             profileId = profileId,
-            message = message ?: "Couldn't reach the saved local address."
+            message = "Couldn't reach the saved home address on this network."
         )
     }
 
@@ -883,6 +984,7 @@ class PoolViewModel(
     }
 
     override fun onCleared() {
+        localRecoveryJob?.cancel()
         beginConnectionRequest()
         session.close()
         super.onCleared()

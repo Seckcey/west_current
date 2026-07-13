@@ -43,14 +43,22 @@ sealed class ConnectionAttemptResult {
     }
 
     /**
-     * Candidate connected but failed validation (e.g. controller identity mismatch)
-     * and was never installed into the live session.
+     * Candidate connected but failed validation and was never installed.
+     * [code] is a stable non-secret classifier for ViewModel branching.
      */
     class Rejected(
         override val generation: Int,
-        val reason: String
+        val reason: String,
+        val code: RejectCode = RejectCode.IDENTITY_MISMATCH
     ) : ConnectionAttemptResult() {
-        override fun toString(): String = "Rejected(gen=$generation, reason=$reason)"
+        override fun toString(): String =
+            "Rejected(gen=$generation, code=$code, reason=$reason)"
+    }
+
+    enum class RejectCode {
+        IDENTITY_MISMATCH,
+        /** Expected saved identity is known but candidate reported none. */
+        CONTROLLER_IDENTITY_UNAVAILABLE
     }
 
     class Closed(override val generation: Int = -1) : ConnectionAttemptResult() {

@@ -99,8 +99,8 @@ class MainActivity : ComponentActivity() {
                         savedPoolsState = savedPoolsState,
                         passwordPrompt = passwordPrompt,
                         onConnectSavedPool = vm::connectSavedPool,
-                        onSubmitSavedPassword = { id, pass, remember, epoch ->
-                            vm.submitSavedPoolPassword(id, pass, remember, epoch)
+                        onSubmitSavedPassword = { id, pass, remember, epoch, reason ->
+                            vm.submitSavedPoolPassword(id, pass, remember, epoch, reason)
                         },
                         onDismissPasswordPrompt = vm::dismissPasswordPrompt,
                         onRenameSavedPool = vm::renameSavedPool,

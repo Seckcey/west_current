@@ -15,6 +15,17 @@ class ConnectSaveOptions(
 }
 
 /**
+ * Why the password prompt is shown. Non-secret; must survive through the successful
+ * override connection so Remember-off can remove a known-bad stored password.
+ */
+enum class PasswordPromptReason {
+    /** Route has no stored password (or blank never succeeded). */
+    MISSING_PASSWORD,
+    /** A remembered password was rejected; user is supplying a replacement. */
+    REPLACE_REJECTED_STORED_PASSWORD
+}
+
+/**
  * Non-secret UI state for a password-only reconnect prompt.
  * Never carries system code, address, or decrypted route material.
  */
@@ -22,13 +33,16 @@ class SavedPoolPasswordPrompt(
     val profileId: SavedPoolId,
     val displayName: String,
     val routeKind: SavedRouteKind,
-    val replacingFailedStoredPassword: Boolean = false,
+    val reason: PasswordPromptReason = PasswordPromptReason.MISSING_PASSWORD,
     /** ViewModel request epoch that created this prompt — stale prompts are ignored. */
     val requestEpoch: Int = 0
 ) {
+    val isReplacement: Boolean
+        get() = reason == PasswordPromptReason.REPLACE_REJECTED_STORED_PASSWORD
+
     override fun toString(): String =
         "SavedPoolPasswordPrompt(id=$profileId, name=$displayName, kind=$routeKind, " +
-            "replacing=$replacingFailedStoredPassword, epoch=$requestEpoch)"
+            "reason=$reason, epoch=$requestEpoch)"
 }
 
 /**

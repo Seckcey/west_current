@@ -229,32 +229,77 @@ class AndroidAtomicVaultFileStore(
         android.util.AtomicFile(File(directory, fileName))
     }
 
-    override fun exists(): Boolean = atomicFile.baseFile.exists()
+    /**
+     * Safe probe only — must not bypass [read]'s AtomicFile recovery path.
+     * Prefer calling [read] and treating null as empty.
+     */
+    override fun exists(): Boolean {
+        return try {
+            atomicFile.openRead().use { true }
+        } catch (_: java.io.FileNotFoundException) {
+            false
+        } catch (_: Exception) {
+            // Unknown — let read() classify
+            true
+        }
+    }
 
+    /**
+     * Read only through [android.util.AtomicFile.openRead] recovery API.
+     * Do not trust [android.util.AtomicFile.getBaseFile] size/existence before open.
+     */
     override fun read(): ByteArray? {
-        val base = atomicFile.baseFile
-        if (!base.exists()) return null
-        val size = base.length()
-        if (size == 0L) {
-            throw VaultException(VaultHealth.CORRUPT, "Zero-byte vault")
-        }
-        if (size > InMemoryVaultFileStore.MAX_ENVELOPE_BYTES) {
-            throw VaultException(VaultHealth.CORRUPT, "Vault exceeds size limit")
-        }
         return try {
             atomicFile.openRead().use { input ->
-                val out = ByteArray(size.toInt())
-                var off = 0
-                while (off < out.size) {
-                    val n = input.read(out, off, out.size - off)
-                    if (n < 0) break
-                    off += n
+                // Prefer channel size when available; else stream-available upper bound.
+                val sizeLong = try {
+                    input.channel?.size() ?: -1L
+                } catch (_: Exception) {
+                    -1L
                 }
-                if (off == 0) {
+                if (sizeLong == 0L) {
                     throw VaultException(VaultHealth.CORRUPT, "Zero-byte vault")
                 }
-                if (off != out.size) out.copyOf(off) else out
+                if (sizeLong > InMemoryVaultFileStore.MAX_ENVELOPE_BYTES) {
+                    throw VaultException(VaultHealth.CORRUPT, "Vault exceeds size limit")
+                }
+                if (sizeLong > 0) {
+                    val out = ByteArray(sizeLong.toInt())
+                    var off = 0
+                    while (off < out.size) {
+                        val n = input.read(out, off, out.size - off)
+                        if (n < 0) break
+                        off += n
+                    }
+                    if (off == 0) {
+                        throw VaultException(VaultHealth.CORRUPT, "Zero-byte vault")
+                    }
+                    if (off != out.size) {
+                        throw VaultException(VaultHealth.CORRUPT, "Unexpected vault truncation")
+                    }
+                    return@use out
+                }
+                // Unknown size: read with growth cap
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(8_192)
+                var total = 0
+                while (true) {
+                    val n = input.read(chunk)
+                    if (n < 0) break
+                    total += n
+                    if (total > InMemoryVaultFileStore.MAX_ENVELOPE_BYTES) {
+                        throw VaultException(VaultHealth.CORRUPT, "Vault exceeds size limit")
+                    }
+                    buf.write(chunk, 0, n)
+                }
+                val out = buf.toByteArray()
+                if (out.isEmpty()) {
+                    throw VaultException(VaultHealth.CORRUPT, "Zero-byte vault")
+                }
+                out
             }
+        } catch (e: java.io.FileNotFoundException) {
+            null // no committed vault
         } catch (e: VaultException) {
             throw e
         } catch (e: Exception) {

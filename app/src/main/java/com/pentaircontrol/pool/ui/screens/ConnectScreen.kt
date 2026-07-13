@@ -98,7 +98,9 @@ fun ConnectScreen(
     savedPoolsState: SavedPoolsListState = SavedPoolsListState.Available(emptyList()),
     passwordPrompt: SavedPoolPasswordPrompt? = null,
     onConnectSavedPool: (SavedPoolId) -> Unit = {},
-    onSubmitSavedPassword: (SavedPoolId, String, Boolean, Int) -> Unit = { _, _, _, _ -> },
+    onSubmitSavedPassword: (
+        SavedPoolId, String, Boolean, Int, com.pentaircontrol.pool.savedpools.PasswordPromptReason
+    ) -> Unit = { _, _, _, _, _ -> },
     onDismissPasswordPrompt: () -> Unit = {},
     onRenameSavedPool: (SavedPoolId, String) -> Unit = { _, _ -> },
     onDeleteSavedPool: (SavedPoolId) -> Unit = {},
@@ -320,10 +322,10 @@ fun ConnectScreen(
     passwordPrompt?.let { prompt ->
         SavedPasswordDialog(
             displayName = prompt.displayName,
-            replacing = prompt.replacingFailedStoredPassword,
+            replacing = prompt.isReplacement,
             onSubmit = { password, remember ->
                 onSubmitSavedPassword(
-                    prompt.profileId, password, remember, prompt.requestEpoch
+                    prompt.profileId, password, remember, prompt.requestEpoch, prompt.reason
                 )
             },
             onDismiss = onDismissPasswordPrompt

@@ -24,32 +24,25 @@ class AndroidKeystoreVaultCipher(
 ) : VaultCipher {
 
     override fun encrypt(plaintext: ByteArray): ByteArray {
-        val key = getOrCreateKey()
         return try {
+            val key = getOrCreateKey()
             AesGcmVaultEnvelope.encrypt(key, plaintext)
         } catch (e: VaultException) {
             throw e
         } catch (e: Exception) {
-            throw mapCryptoFailure(e, encrypting = true)
+            throw mapKeyOrCryptoFailure(e, encrypting = true)
         }
     }
 
     override fun decrypt(envelope: ByteArray): ByteArray {
-        val key = try {
-            getExistingKey()
-        } catch (e: UnrecoverableKeyException) {
-            throw VaultException(VaultHealth.KEY_INVALIDATED, "Keystore key invalidated", e)
-        } catch (e: ProviderException) {
-            throw VaultException(VaultHealth.LOCKED_OR_UNAVAILABLE, "Keystore temporarily unavailable", e)
-        } catch (e: Exception) {
-            throw VaultException(VaultHealth.KEYSTORE_MISSING, "Keystore key missing", e)
-        } ?: throw VaultException(VaultHealth.KEYSTORE_MISSING, "Keystore key missing")
         return try {
+            val key = getExistingKey()
+                ?: throw VaultException(VaultHealth.KEYSTORE_MISSING, "Keystore key missing")
             AesGcmVaultEnvelope.decrypt(key, envelope)
         } catch (e: VaultException) {
             throw e
         } catch (e: Exception) {
-            throw mapCryptoFailure(e, encrypting = false)
+            throw mapKeyOrCryptoFailure(e, encrypting = false)
         }
     }
 
@@ -65,19 +58,25 @@ class AndroidKeystoreVaultCipher(
                 return KeyDeleteResult.AlreadyAbsent
             }
             ks.deleteEntry(keyAlias)
-            // Verify absence
             ks.load(null)
             if (ks.containsAlias(keyAlias)) {
                 KeyDeleteResult.Failed(
-                    VaultHealth.IO_FAILURE,
+                    VaultHealth.KEYSTORE_MISSING,
                     "Keystore alias still present after delete"
                 )
             } else {
                 KeyDeleteResult.Deleted
             }
+        } catch (e: UnrecoverableKeyException) {
+            KeyDeleteResult.Failed(VaultHealth.KEY_INVALIDATED, "Keystore key invalidated")
+        } catch (e: ProviderException) {
+            KeyDeleteResult.Failed(
+                VaultHealth.LOCKED_OR_UNAVAILABLE,
+                "Keystore temporarily unavailable"
+            )
         } catch (e: Exception) {
             KeyDeleteResult.Failed(
-                VaultHealth.IO_FAILURE,
+                VaultHealth.LOCKED_OR_UNAVAILABLE,
                 "Keystore key deletion failed"
             )
         }
@@ -156,26 +155,40 @@ class AndroidKeystoreVaultCipher(
         return entry.secretKey
     }
 
-    private fun mapCryptoFailure(e: Exception, encrypting: Boolean): VaultException {
+    /**
+     * Maps key access/creation and crypto failures. Does **not** map every Cipher.init
+     * failure to KEY_INVALIDATED — only clear invalidation / unrecoverable cases.
+     * Genuine GCM tag failures from doFinal → AUTH_TAG_FAILURE.
+     */
+    private fun mapKeyOrCryptoFailure(e: Exception, encrypting: Boolean): VaultException {
+        // Envelope parser already throws typed VaultException for schema/magic.
+        if (e is VaultException) return e
         val msg = e.message.orEmpty()
         return when {
             e is UnrecoverableKeyException ||
-                msg.contains("Key permanently invalidated", ignoreCase = true) ||
-                msg.contains("KeyUserNotAuthenticated", ignoreCase = true) ->
+                msg.contains("Key permanently invalidated", ignoreCase = true) ->
                 VaultException(VaultHealth.KEY_INVALIDATED, "Keystore key invalidated", e)
             e is ProviderException ||
-                msg.contains("KeyStore is not available", ignoreCase = true) ->
+                msg.contains("KeyStore is not available", ignoreCase = true) ||
+                msg.contains("not initialized", ignoreCase = true) &&
+                msg.contains("KeyStore", ignoreCase = true) ->
                 VaultException(VaultHealth.LOCKED_OR_UNAVAILABLE, "Keystore unavailable", e)
             !encrypting && (
-                msg.contains("MAC", ignoreCase = true) ||
-                    msg.contains("tag", ignoreCase = true) ||
+                e is javax.crypto.AEADBadTagException ||
+                    msg.contains("MAC", ignoreCase = true) ||
+                    msg.contains("tag mismatch", ignoreCase = true) ||
                     msg.contains("AEADBadTag", ignoreCase = true)
                 ) ->
                 VaultException(VaultHealth.AUTH_TAG_FAILURE, "Vault authentication failed", e)
+            encrypting && (
+                e is java.security.InvalidKeyException ||
+                    msg.contains("KeyStoreException", ignoreCase = true)
+                ) ->
+                VaultException(VaultHealth.KEYSTORE_MISSING, "Keystore key generation failed", e)
             else ->
                 VaultException(
-                    if (encrypting) VaultHealth.IO_FAILURE else VaultHealth.AUTH_TAG_FAILURE,
-                    if (encrypting) "Vault encryption failed" else "Vault authentication failed",
+                    VaultHealth.LOCKED_OR_UNAVAILABLE,
+                    if (encrypting) "Vault encryption failed" else "Vault decryption failed",
                     e
                 )
         }

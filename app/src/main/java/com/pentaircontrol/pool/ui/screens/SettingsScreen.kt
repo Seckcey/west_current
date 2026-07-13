@@ -526,14 +526,11 @@ private fun SavedPoolsSettingsCard(
                             },
                             onRemove = { removeId = pool.id to pool.displayName },
                             onPrefer = { onMarkPreferred(pool.id) },
-                            onForgetPassword = {
-                                // Prefer remote if present; otherwise local.
-                                val kind = if (pool.hasRemoteRoute) {
-                                    SavedRouteKind.SCREENLOGIC_REMOTE
-                                } else {
-                                    SavedRouteKind.SCREENLOGIC_LOCAL
-                                }
-                                onForgetPassword(pool.id, kind)
+                            onForgetRemotePassword = {
+                                onForgetPassword(pool.id, SavedRouteKind.SCREENLOGIC_REMOTE)
+                            },
+                            onForgetLocalPassword = {
+                                onForgetPassword(pool.id, SavedRouteKind.SCREENLOGIC_LOCAL)
                             }
                         )
                         HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
@@ -627,7 +624,8 @@ private fun SavedPoolManageRow(
     onRename: () -> Unit,
     onRemove: () -> Unit,
     onPrefer: () -> Unit,
-    onForgetPassword: () -> Unit = {}
+    onForgetRemotePassword: () -> Unit = {},
+    onForgetLocalPassword: () -> Unit = {}
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Text(pool.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -640,24 +638,45 @@ private fun SavedPoolManageRow(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Text(
-            when (pool.passwordStatus) {
-                PasswordStatus.REMEMBERED -> "Password remembered"
-                PasswordStatus.REQUIRED -> "Password required"
-                PasswordStatus.NOT_NEEDED -> "No password needed"
-            },
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        pool.remotePasswordStatus?.let { status ->
+            Text(
+                "Remote: ${passwordStatusLabel(status)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        pool.localPasswordStatus?.let { status ->
+            Text(
+                "Home Wi‑Fi: ${passwordStatusLabel(status)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (pool.remotePasswordStatus == null && pool.localPasswordStatus == null) {
+            Text(
+                passwordStatusLabel(pool.passwordStatus),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onClick = onRename) { Text("Rename") }
             TextButton(onClick = onPrefer) { Text("Prefer") }
-            if (pool.passwordStatus == PasswordStatus.REMEMBERED) {
-                TextButton(onClick = onForgetPassword) { Text("Forget password") }
+            if (pool.remotePasswordStatus == PasswordStatus.REMEMBERED) {
+                TextButton(onClick = onForgetRemotePassword) { Text("Forget remote password") }
+            }
+            if (pool.localPasswordStatus == PasswordStatus.REMEMBERED) {
+                TextButton(onClick = onForgetLocalPassword) { Text("Forget home Wi‑Fi password") }
             }
             TextButton(onClick = onRemove) { Text("Remove") }
         }
     }
+}
+
+private fun passwordStatusLabel(status: PasswordStatus): String = when (status) {
+    PasswordStatus.REMEMBERED -> "Password remembered"
+    PasswordStatus.REQUIRED -> "Password required"
+    PasswordStatus.NOT_NEEDED -> "No password needed"
 }
 
 @Composable

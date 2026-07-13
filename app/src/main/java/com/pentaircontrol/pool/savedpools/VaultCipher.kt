@@ -85,14 +85,24 @@ object AesGcmVaultEnvelope {
         try {
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
         } catch (e: Exception) {
-            // Cipher.init failures are not authentication-tag failures.
-            throw VaultException(VaultHealth.KEY_INVALIDATED, "Cipher init failed", e)
+            // Cipher.init failures are not authentication-tag failures and are not
+            // automatically KEY_INVALIDATED — let the Android Keystore layer classify.
+            throw VaultException(VaultHealth.LOCKED_OR_UNAVAILABLE, "Cipher init failed", e)
         }
         return try {
             cipher.updateAAD(AAD_STRING.toByteArray(Charsets.UTF_8))
             cipher.doFinal(ciphertext)
-        } catch (e: Exception) {
+        } catch (e: javax.crypto.AEADBadTagException) {
             throw VaultException(VaultHealth.AUTH_TAG_FAILURE, "Vault authentication failed", e)
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            if (msg.contains("MAC", ignoreCase = true) ||
+                msg.contains("tag", ignoreCase = true) ||
+                msg.contains("AEAD", ignoreCase = true)
+            ) {
+                throw VaultException(VaultHealth.AUTH_TAG_FAILURE, "Vault authentication failed", e)
+            }
+            throw VaultException(VaultHealth.LOCKED_OR_UNAVAILABLE, "Vault decrypt failed", e)
         }
     }
 }

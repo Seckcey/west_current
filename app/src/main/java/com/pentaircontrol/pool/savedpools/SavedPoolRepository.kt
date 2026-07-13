@@ -384,9 +384,8 @@ class DefaultSavedPoolRepository(
 
     override suspend fun resetVault(): VaultResetResult = mutex.withLock {
         try {
-            if (store.exists()) {
-                store.delete()
-            }
+            // delete is idempotent when absent; avoid exists() bypassing AtomicFile recovery
+            store.delete()
         } catch (e: VaultException) {
             lastHealth = e.health
             return VaultResetResult.PartialFailure(e.health, "Vault file could not be removed")
@@ -421,15 +420,17 @@ class DefaultSavedPoolRepository(
      * JVM String fields cannot be zeroed; minimize scope.
      */
     private inline fun <T> withProfiles(block: (List<SavedPoolProfile>) -> T): T {
-        if (!store.exists()) {
+        // Do not probe exists() separately — AtomicFile recovery is owned by read().
+        val envelope = try {
+            store.read()
+        } catch (e: VaultException) {
+            lastHealth = e.health
+            throw e
+        }
+        if (envelope == null) {
             lastHealth = VaultHealth.EMPTY
             return block(emptyList())
         }
-        val envelope = store.read()
-            ?: run {
-                lastHealth = VaultHealth.EMPTY
-                return block(emptyList())
-            }
         var plain: ByteArray? = null
         return try {
             plain = cipher.decrypt(envelope)
@@ -444,6 +445,7 @@ class DefaultSavedPoolRepository(
             throw VaultException(VaultHealth.AUTH_TAG_FAILURE, "Decrypt failed", e)
         } finally {
             plain?.fill(0)
+            envelope.fill(0)
         }
     }
 
@@ -459,32 +461,41 @@ class DefaultSavedPoolRepository(
         }
     }
 
+    /**
+     * Merge precedence (1.6.2):
+     * 1. Exact adapter + known controller identity
+     * 2. New known identity upgrading exact-route profile with stored identity null
+     * 3. Identity-null connection matching exact-route profile with stored identity null
+     * 4. Otherwise separate profile
+     *
+     * Never merges into a profile that already has a different known identity.
+     * Never merges an identity-null connection into a profile that already has a known identity.
+     */
     private fun findMergeIndex(
         profiles: List<SavedPoolProfile>,
         draft: SavedPoolDraft,
         identity: String?
     ): Int {
-        // 1. Prefer exact adapter + controller identity match
         if (identity != null) {
             val byId = profiles.indexOfFirst {
                 it.controllerIdentity == identity && it.adapterId == draft.adapterId
             }
             if (byId >= 0) return byId
-            // 2. Upgrade provisional exact-route match (identity null)
+            // Upgrade provisional exact-route profile (identity still null)
             val provisional = profiles.indexOfFirst { p ->
                 p.adapterId == draft.adapterId &&
                     p.controllerIdentity == null &&
                     exactRouteMatch(p, draft.route)
             }
             if (provisional >= 0) return provisional
-        } else {
-            // No identity on new connection: exact route match only for provisional merge
-            val exact = profiles.indexOfFirst { p ->
-                p.adapterId == draft.adapterId && exactRouteMatch(p, draft.route)
-            }
-            if (exact >= 0) return exact
+            return -1
         }
-        return -1
+        // Identity-null connection: only merge with identity-null exact-route profile
+        return profiles.indexOfFirst { p ->
+            p.adapterId == draft.adapterId &&
+                p.controllerIdentity == null &&
+                exactRouteMatch(p, draft.route)
+        }
     }
 
     private fun exactRouteMatch(profile: SavedPoolProfile, route: SavedRoute): Boolean {
@@ -613,11 +624,13 @@ class DefaultSavedPoolRepository(
 
 fun SavedPoolProfile.toSummary(): SavedPoolSummary {
     val preferred = routes.find { it.kind == preferredRoute } ?: routes.firstOrNull()
-    val kindLabel = when (preferred?.kind) {
+    val preferredKind = preferred?.kind ?: preferredRoute
+    val kindLabel = when (preferredKind) {
         SavedRouteKind.SCREENLOGIC_REMOTE -> "Remote"
         SavedRouteKind.SCREENLOGIC_LOCAL -> "Home Wi‑Fi"
-        null -> "Saved"
     }
+    val hasLocal = routes.any { it.kind == SavedRouteKind.SCREENLOGIC_LOCAL }
+    val hasRemote = routes.any { it.kind == SavedRouteKind.SCREENLOGIC_REMOTE }
     return SavedPoolSummary(
         id = id,
         displayName = displayName,
@@ -626,10 +639,17 @@ fun SavedPoolProfile.toSummary(): SavedPoolSummary {
         lastSuccessAtMs = lastSuccessAtMs,
         passwordRequired = passwordRequiredForConnect(),
         readyToConnect = readyToConnect(),
-        hasLocalRoute = routes.any { it.kind == SavedRouteKind.SCREENLOGIC_LOCAL },
-        hasRemoteRoute = routes.any { it.kind == SavedRouteKind.SCREENLOGIC_REMOTE },
+        hasLocalRoute = hasLocal,
+        hasRemoteRoute = hasRemote,
         isPreferred = isPreferred,
-        passwordStatus = passwordStatus()
+        preferredRouteKind = preferredKind,
+        passwordStatus = passwordStatus(preferredKind),
+        remotePasswordStatus = if (hasRemote) {
+            passwordStatus(SavedRouteKind.SCREENLOGIC_REMOTE)
+        } else null,
+        localPasswordStatus = if (hasLocal) {
+            passwordStatus(SavedRouteKind.SCREENLOGIC_LOCAL)
+        } else null
     )
 }
 
@@ -687,11 +707,19 @@ object SavedPoolDraftFactory {
         )
     }
 
-    /** Map legacy Boolean consent to explicit decision for a new profile. */
-    fun decisionForNewProfile(rememberPassword: Boolean, passwordBlank: Boolean): PasswordSaveDecision =
+    /**
+     * Decision for a connection that may merge into an existing profile.
+     * Remember off → preserve any existing stored password (repository translates to omit
+     * when creating a brand-new profile with nothing to preserve).
+     */
+    fun decisionForConnection(rememberPassword: Boolean, passwordBlank: Boolean): PasswordSaveDecision =
         when {
-            passwordBlank -> PasswordSaveDecision.OMIT_FOR_NEW_PROFILE
-            rememberPassword -> PasswordSaveDecision.STORE_NEW
-            else -> PasswordSaveDecision.OMIT_FOR_NEW_PROFILE
+            rememberPassword && !passwordBlank -> PasswordSaveDecision.STORE_NEW
+            rememberPassword && passwordBlank -> PasswordSaveDecision.STORE_NEW // records blank-ok
+            else -> PasswordSaveDecision.PRESERVE_EXISTING
         }
+
+    /** @deprecated Use [decisionForConnection] for any path that may merge. */
+    fun decisionForNewProfile(rememberPassword: Boolean, passwordBlank: Boolean): PasswordSaveDecision =
+        decisionForConnection(rememberPassword, passwordBlank)
 }

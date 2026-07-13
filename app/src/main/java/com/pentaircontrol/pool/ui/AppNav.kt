@@ -123,7 +123,9 @@ fun PoolApp(
     savedPoolsState: SavedPoolsListState = SavedPoolsListState.Available(emptyList()),
     passwordPrompt: SavedPoolPasswordPrompt? = null,
     onConnectSavedPool: (SavedPoolId) -> Unit = {},
-    onSubmitSavedPassword: (SavedPoolId, String, Boolean, Int) -> Unit = { _, _, _, _ -> },
+    onSubmitSavedPassword: (
+        SavedPoolId, String, Boolean, Int, com.pentaircontrol.pool.savedpools.PasswordPromptReason
+    ) -> Unit = { _, _, _, _, _ -> },
     onDismissPasswordPrompt: () -> Unit = {},
     onRenameSavedPool: (SavedPoolId, String) -> Unit = { _, _ -> },
     onDeleteSavedPool: (SavedPoolId) -> Unit = {},
