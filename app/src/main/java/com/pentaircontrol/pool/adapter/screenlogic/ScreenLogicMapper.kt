@@ -8,6 +8,7 @@ import com.pentaircontrol.pool.domain.BodyKind
 import com.pentaircontrol.pool.domain.BodyState
 import com.pentaircontrol.pool.domain.ChemistrySnapshot
 import com.pentaircontrol.pool.domain.CircuitState
+import com.pentaircontrol.pool.domain.CircuitVisibility
 import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.DiscoveredGateway
 import com.pentaircontrol.pool.domain.DomainCommandKind
@@ -15,6 +16,7 @@ import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.SystemCapabilities
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
+import com.pentaircontrol.pool.protocol.ControllerConfigDecoder.CircuitConfigRecord
 import com.pentaircontrol.pool.data.HeatMode as LegacyHeatMode
 
 /**
@@ -34,13 +36,14 @@ object ScreenLogicMapper {
         status: PoolStatus,
         path: ConnectionPath,
         asOfMs: Long = System.currentTimeMillis(),
-        temperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN
+        temperatureUnit: TemperatureUnit = TemperatureUnit.UNKNOWN,
+        circuitConfig: Map<Int, CircuitConfigRecord> = emptyMap()
     ): SiteSnapshot {
         val bodies = buildList {
             add(bodyToDomain(status.pool, BodyKind.POOL, protocolIndex = 0, temperatureUnit))
             add(bodyToDomain(status.spa, BodyKind.SPA, protocolIndex = 1, temperatureUnit))
         }
-        val circuits = status.circuits.map { circuitToDomain(it) }
+        val circuits = circuitsToDomain(status.circuits, circuitConfig)
         val lightPrograms = ScreenLogicLightPrograms.domainPrograms()
         val lightTargets = ScreenLogicLightPrograms.domainTargets()
         val caps = SystemCapabilities(
@@ -50,7 +53,11 @@ object ScreenLogicMapper {
                 DomainCommandKind.SET_HEAT_MODE,
                 DomainCommandKind.SEND_LIGHT_PROGRAM
             ),
-            controllableCircuits = circuits.filter { it.isControllable }.map { it.id }.toSet(),
+            // Controller-hidden circuits are not user-facing controls.
+            controllableCircuits = circuits
+                .filter { it.isControllable && it.visibility != CircuitVisibility.HIDDEN }
+                .map { it.id }
+                .toSet(),
             heatCapableBodies = bodies.filter { it.supportsHeat }.map { it.id }.toSet(),
             lightPrograms = lightPrograms.map { it.id }.toSet(),
             lightTargets = lightTargets.map { it.id }.toSet()
@@ -112,12 +119,67 @@ object ScreenLogicMapper {
 
     private fun legacyHeatCode(mode: LegacyHeatMode): Int = mode.code
 
-    private fun circuitToDomain(c: Circuit): CircuitState =
-        CircuitState(
-            id = ScreenLogicIds.circuit(c.id),
-            displayName = c.name,
-            isOn = c.isOn,
-            isControllable = true,
-            hasDelay = c.hasDelay
-        )
+    /**
+     * Circuits with controller metadata applied:
+     * - Same-protocol-ID duplicate records collapse (first record wins; the
+     *   collapse is surfaced in the kept circuit's diagnostics detail).
+     * - Distinct IDs are never merged, whatever their names or states.
+     * - Roles/visibility come only from structured metadata (conservative).
+     * - Duplicate display names among distinct circuits get disambiguated; the
+     *   most primary member keeps the clean name, and any circuit that needed a
+     *   technical "· Circuit N" suffix is demoted to EQUIPMENT_ONLY so suffixes
+     *   never reach the Home surface.
+     */
+    private fun circuitsToDomain(
+        raw: List<Circuit>,
+        config: Map<Int, CircuitConfigRecord>
+    ): List<CircuitState> {
+        // Same-ID duplicate records collapse to the first occurrence only.
+        val duplicateCounts = raw.groupingBy { it.id }.eachCount()
+        val unique = raw.distinctBy { it.id }
+
+        val candidates = unique.map { c ->
+            val record = config[c.id]
+            ScreenLogicCircuitSemantics.NameCandidate(
+                protocolId = c.id,
+                baseName = c.name,
+                role = ScreenLogicCircuitSemantics.roleFor(record),
+                visibility = ScreenLogicCircuitSemantics.visibilityFor(record)
+            )
+        }
+        val decisions = ScreenLogicCircuitSemantics.disambiguateNames(candidates)
+
+        return unique.map { c ->
+            val record = config[c.id]
+            val decision = decisions[c.id]
+            val baseVisibility = ScreenLogicCircuitSemantics.visibilityFor(record)
+            val visibility = if (decision?.suffixed == true &&
+                baseVisibility == CircuitVisibility.PRIMARY
+            ) {
+                // Technical suffixes belong in Equipment, never on Home.
+                CircuitVisibility.EQUIPMENT_ONLY
+            } else {
+                baseVisibility
+            }
+            val collapsed = (duplicateCounts[c.id] ?: 1) - 1
+            val detail = ScreenLogicCircuitSemantics.technicalDetail(c.id, record) +
+                if (collapsed > 0) {
+                    " · duplicate status records collapsed (${collapsed + 1}×, first kept)"
+                } else {
+                    ""
+                }
+            CircuitState(
+                id = ScreenLogicIds.circuit(c.id),
+                displayName = decision?.label ?: c.name,
+                isOn = c.isOn,
+                isControllable = true,
+                hasDelay = c.hasDelay,
+                role = ScreenLogicCircuitSemantics.roleFor(record),
+                visibility = visibility,
+                // Honest: only a name the controller config actually carried.
+                configuredName = record?.configuredName,
+                technicalDetail = detail
+            )
+        }
+    }
 }

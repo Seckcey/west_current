@@ -40,6 +40,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.pentaircontrol.pool.domain.CircuitVisibility
 import com.pentaircontrol.pool.domain.CommandReceipt
 import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.SiteSnapshot
@@ -325,6 +326,71 @@ fun SettingsScreen(
                                 "${it.bodies.size} / ${it.circuits.size} / ${it.lightPrograms.size}"
                             } ?: "—"
                         )
+                        // Configured circuits — read-only metadata so duplicate or
+                        // hidden circuits can be identified on real controllers.
+                        if (site != null && site.circuits.isNotEmpty()) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            var showCircuits by rememberSaveable { mutableStateOf(false) }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .clickable(role = Role.Button) { showCircuits = !showCircuits },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Configured circuits (${site.circuits.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    if (showCircuits) Icons.Filled.ExpandLess
+                                    else Icons.Filled.ExpandMore,
+                                    contentDescription = if (showCircuits) "Collapse" else "Expand",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            AnimatedVisibility(visible = showCircuits) {
+                                Column {
+                                    site.circuits.forEach { c ->
+                                        Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                                            Text(
+                                                c.displayName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                buildString {
+                                                    append("id ${c.id.value}\n")
+                                                    c.technicalDetail?.let { append("$it\n") }
+                                                    append("configured name: ${c.configuredName ?: "—"}\n")
+                                                    append("role ${c.role} · ${c.visibility}\n")
+                                                    // Honest controllability: what commands would
+                                                    // actually be accepted, not the raw flag.
+                                                    val commandable = c.isControllable &&
+                                                        c.id in site.capabilities.controllableCircuits
+                                                    append(
+                                                        "state ${if (c.isOn) "ON" else "OFF"} · " +
+                                                            when {
+                                                                commandable -> "controllable"
+                                                                c.visibility ==
+                                                                    CircuitVisibility.HIDDEN ->
+                                                                    "hidden — commands rejected"
+                                                                else -> "display only"
+                                                            } +
+                                                            if (c.hasDelay) " · delay active" else ""
+                                                    )
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if (receipts.isNotEmpty()) {
                             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                             Text(

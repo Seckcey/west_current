@@ -36,6 +36,25 @@ package com.pentaircontrol.pool.protocol
  */
 object ControllerConfigDecoder {
 
+    /**
+     * One structured circuit record from CTRLCONFIG. All integers are raw
+     * ScreenLogic wire values and must stay inside the protocol/adapter layers —
+     * the ScreenLogic adapter maps them to vendor-neutral semantics.
+     */
+    data class CircuitConfigRecord(
+        val circuitId: Int,
+        /** Sanitized configured name, or null when unusable. */
+        val configuredName: String?,
+        val functionCode: Int,
+        val interfaceCode: Int,
+        val flags: Int,
+        val colorSet: Int,
+        val colorPosition: Int,
+        val colorStagger: Int,
+        val deviceId: Int,
+        val defaultRuntimeSeconds: Int
+    )
+
     data class Result(
         val circuitNamesById: Map<Int, String>,
         /**
@@ -52,10 +71,19 @@ object ControllerConfigDecoder {
          * This — never a credential, address, or connection target — is the only
          * permissible source material for persistent per-controller preference keys.
          */
-        val controllerId: Long? = null
+        val controllerId: Long? = null,
+        /**
+         * Full structured circuit records keyed by circuit ID. Metadata is only
+         * attached to an ID when that circuit's structured record decoded fully —
+         * a malformed record never shifts metadata onto a different circuit.
+         */
+        val circuitRecords: Map<Int, CircuitConfigRecord> = emptyMap()
     ) {
         companion object {
-            val EMPTY = Result(emptyMap(), null, 0, emptyList(), controllerId = null)
+            val EMPTY = Result(
+                emptyMap(), null, 0, emptyList(),
+                controllerId = null, circuitRecords = emptyMap()
+            )
         }
     }
 
@@ -124,29 +152,56 @@ object ControllerConfigDecoder {
         r.readSlString() // default circuit name (unused for mapping)
 
         val circuitCount = r.readUInt32().coerceIn(0, 128)
-        val names = linkedMapOf<Int, String>()
+        val records = linkedMapOf<Int, CircuitConfigRecord>()
+        var truncated = false
         repeat(circuitCount) {
-            if (r.remaining() < 8) return@repeat
+            if (truncated) return@repeat
+            if (r.remaining() < 8) {
+                // Stop rather than continue misaligned: a partial record must never
+                // let later bytes masquerade as a different circuit's metadata.
+                truncated = true
+                return@repeat
+            }
             val circuitId = r.readInt32()
             val name = sanitizeName(r.readSlString())
-            // Structured fields after name — required to stay aligned
+            // Structured fields after name — read strictly to stay aligned.
             r.readUInt8() // nameIndex
-            r.readUInt8() // function
-            r.readUInt8() // interface
-            r.readUInt8() // flags
-            r.readUInt8() // colorSet
-            r.readUInt8() // colorPos
-            r.readUInt8() // colorStagger
-            r.readUInt8() // deviceId
-            if (r.remaining() >= 2) r.readUInt16() else return@repeat // defaultRuntime
+            val functionCode = r.readUInt8()
+            val interfaceCode = r.readUInt8()
+            val flags = r.readUInt8()
+            val colorSet = r.readUInt8()
+            val colorPosition = r.readUInt8()
+            val colorStagger = r.readUInt8()
+            val deviceId = r.readUInt8()
+            if (r.remaining() < 2) {
+                truncated = true
+                return@repeat // record incomplete — discard it and stop
+            }
+            val defaultRuntime = r.readUInt16()
             if (r.remaining() >= 2) {
                 r.readUInt8()
                 r.readUInt8()
+            } else {
+                truncated = true
             }
-            if (name != null && circuitId in 1..10_000) {
-                names[circuitId] = name
+            if (circuitId in 1..10_000) {
+                records[circuitId] = CircuitConfigRecord(
+                    circuitId = circuitId,
+                    configuredName = name,
+                    functionCode = functionCode,
+                    interfaceCode = interfaceCode,
+                    flags = flags,
+                    colorSet = colorSet,
+                    colorPosition = colorPosition,
+                    colorStagger = colorStagger,
+                    deviceId = deviceId,
+                    defaultRuntimeSeconds = defaultRuntime
+                )
             }
         }
+        val names = records.values
+            .filter { it.configuredName != null }
+            .associateTo(linkedMapOf()) { it.circuitId to it.configuredName!! }
 
         // Color table follows circuits — parse only to keep alignment for tests that
         // include color names; never assign color names to circuit IDs.
@@ -176,7 +231,8 @@ object ControllerConfigDecoder {
             },
             circuitCount = circuitCount,
             colorNames = colorNames,
-            controllerId = controllerId
+            controllerId = controllerId,
+            circuitRecords = records
         )
     }
 
@@ -203,8 +259,24 @@ object ControllerConfigDecoder {
         colors: List<String> = emptyList(),
         isCelsius: Boolean = false,
         controllerId: Long = 1L,
-        unitByteOverride: Int? = null
+        unitByteOverride: Int? = null,
+        /** Structured records take precedence over [circuits] when provided. */
+        records: List<CircuitConfigRecord>? = null
     ): ByteArray {
+        val effectiveRecords = records ?: circuits.map { (id, name) ->
+            CircuitConfigRecord(
+                circuitId = id,
+                configuredName = name,
+                functionCode = 0,
+                interfaceCode = 0,
+                flags = 0,
+                colorSet = 0,
+                colorPosition = 0,
+                colorStagger = 0,
+                deviceId = 0,
+                defaultRuntimeSeconds = 0
+            )
+        }
         val parts = ArrayList<ByteArray>()
         parts += packU32((controllerId and 0xFFFF_FFFFL).toInt()) // controllerId (unsigned wire value)
         parts += byteArrayOf(40, 104, 40, 104) // min/max ×2
@@ -212,13 +284,23 @@ object ControllerConfigDecoder {
         parts += byteArrayOf(unitByte.toByte(), 0, 0, 0) // unit + types + data
         parts += packU32(0) // equipment flags
         parts += SlMessage.encodeSlString("Circuit")
-        parts += packU32(circuits.size)
-        for ((id, name) in circuits) {
-            parts += packI32(id)
-            parts += SlMessage.encodeSlString(name)
-            parts += byteArrayOf(0, 0, 0, 0) // nameIndex, function, interface, flags
-            parts += byteArrayOf(0, 0, 0, 0) // color + deviceId
-            parts += packU16(0) // runtime
+        parts += packU32(effectiveRecords.size)
+        for (rec in effectiveRecords) {
+            parts += packI32(rec.circuitId)
+            parts += SlMessage.encodeSlString(rec.configuredName ?: "")
+            parts += byteArrayOf(
+                0,
+                (rec.functionCode and 0xFF).toByte(),
+                (rec.interfaceCode and 0xFF).toByte(),
+                (rec.flags and 0xFF).toByte()
+            ) // nameIndex, function, interface, flags
+            parts += byteArrayOf(
+                (rec.colorSet and 0xFF).toByte(),
+                (rec.colorPosition and 0xFF).toByte(),
+                (rec.colorStagger and 0xFF).toByte(),
+                (rec.deviceId and 0xFF).toByte()
+            ) // color + deviceId
+            parts += packU16(rec.defaultRuntimeSeconds) // runtime
             parts += byteArrayOf(0, 0) // pad
         }
         parts += packU32(colors.size)

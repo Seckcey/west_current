@@ -37,6 +37,13 @@ class ScreenLogicClient(
     private val senderId = AtomicInteger(0)
     private val circuitNames = mutableMapOf<Int, String>()
 
+    /** Structured CTRLCONFIG circuit records from the last successful decode. */
+    private val circuitRecords = mutableMapOf<Int, ControllerConfigDecoder.CircuitConfigRecord>()
+
+    /** Copy of the structured circuit configuration, keyed by protocol circuit ID. */
+    fun circuitConfigRecords(): Map<Int, ControllerConfigDecoder.CircuitConfigRecord> =
+        circuitRecords.toMap()
+
     /**
      * Controller-reported temperature scale from a successful CTRLCONFIG decode.
      * Retained for the client lifetime; a later malformed refresh does not clear it.
@@ -154,6 +161,7 @@ class ScreenLogicClient(
         learnedConfiguredUnit.set(null)
         learnedControllerId.set(null)
         circuitNames.clear()
+        circuitRecords.clear()
         try {
             input?.close()
         } catch (_: Exception) {
@@ -217,6 +225,8 @@ class ScreenLogicClient(
         if (decoded.circuitCount > 0 || decoded.circuitNamesById.isNotEmpty()) {
             circuitNames.clear()
             circuitNames.putAll(decoded.circuitNamesById)
+            circuitRecords.clear()
+            circuitRecords.putAll(decoded.circuitRecords)
         }
         val isC = decoded.isCelsius
         if (isC != null) {

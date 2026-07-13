@@ -237,4 +237,157 @@ class ControllerConfigDecoderTest {
         assertEquals(777L, r.controllerId)
         assertNull(r.isCelsius)
     }
+
+    // ——— Phase 1.5.2: structured circuit records ———
+
+    private fun record(
+        id: Int,
+        name: String?,
+        function: Int = 0,
+        iface: Int = 0,
+        flags: Int = 0,
+        deviceId: Int = 0,
+        runtime: Int = 0
+    ) = ControllerConfigDecoder.CircuitConfigRecord(
+        circuitId = id,
+        configuredName = name,
+        functionCode = function,
+        interfaceCode = iface,
+        flags = flags,
+        colorSet = 0,
+        colorPosition = 0,
+        colorStagger = 0,
+        deviceId = deviceId,
+        defaultRuntimeSeconds = runtime
+    )
+
+    @Test
+    fun structuredRecords_retainFunctionInterfaceDeviceAndRuntime() {
+        val fixture = ControllerConfigDecoder.buildFixture(
+            circuits = emptyList(),
+            records = listOf(
+                record(500, "Spa", function = 1, iface = 1, deviceId = 3, runtime = 720),
+                record(505, "Pool", function = 2, iface = 0, deviceId = 0, runtime = 300),
+                record(508, "Pool", function = 0, iface = 0, deviceId = 7, runtime = 0)
+            )
+        )
+        val decoded = ControllerConfigDecoder.decode(fixture)
+        assertEquals(3, decoded.circuitRecords.size)
+
+        val spa = decoded.circuitRecords[500]!!
+        assertEquals("Spa", spa.configuredName)
+        assertEquals(1, spa.functionCode)
+        assertEquals(1, spa.interfaceCode)
+        assertEquals(3, spa.deviceId)
+        assertEquals(720, spa.defaultRuntimeSeconds)
+
+        val pool = decoded.circuitRecords[505]!!
+        assertEquals(2, pool.functionCode)
+        assertEquals(0, pool.interfaceCode)
+
+        val pool2 = decoded.circuitRecords[508]!!
+        assertEquals(0, pool2.functionCode)
+        assertEquals(7, pool2.deviceId)
+
+        // Derived name map stays consistent with the records.
+        assertEquals("Pool", decoded.circuitNamesById[505])
+        assertEquals("Spa", decoded.circuitNamesById[500])
+    }
+
+    @Test
+    fun truncatedSecondRecord_neverShiftsMetadataToAnotherCircuit() {
+        val full = ControllerConfigDecoder.buildFixture(
+            circuits = emptyList(),
+            colors = emptyList(),
+            records = listOf(
+                record(500, "Spa", function = 1, iface = 1, deviceId = 3),
+                record(505, "Pool", function = 2, iface = 0, deviceId = 9)
+            )
+        )
+        // Compute the exact end of record 1 from a single-record fixture (its size
+        // minus the trailing 4-byte color count), then keep only 4 extra bytes of
+        // record 2 (its circuit id) — not a full record.
+        val oneRecord = ControllerConfigDecoder.buildFixture(
+            circuits = emptyList(),
+            colors = emptyList(),
+            records = listOf(record(500, "Spa", function = 1, iface = 1, deviceId = 3))
+        )
+        val truncated = full.copyOf(oneRecord.size)
+        val decoded = ControllerConfigDecoder.decode(truncated)
+        // Record 1 intact, record 2 dropped entirely — its metadata must not
+        // appear anywhere, especially not under a different circuit ID.
+        assertEquals(setOf(500), decoded.circuitRecords.keys)
+        assertEquals(1, decoded.circuitRecords[500]!!.functionCode)
+        assertEquals(3, decoded.circuitRecords[500]!!.deviceId)
+        assertNull(decoded.circuitRecords[505])
+        assertTrue(decoded.circuitRecords.values.none { it.deviceId == 9 })
+    }
+
+    @Test
+    fun structuredRecords_retainFlagsAndColorFields() {
+        val fixture = ControllerConfigDecoder.buildFixture(
+            circuits = emptyList(),
+            records = listOf(
+                ControllerConfigDecoder.CircuitConfigRecord(
+                    circuitId = 502,
+                    configuredName = "Pool Light",
+                    functionCode = 16,
+                    interfaceCode = 4,
+                    flags = 9,
+                    colorSet = 3,
+                    colorPosition = 5,
+                    colorStagger = 7,
+                    deviceId = 2,
+                    defaultRuntimeSeconds = 60
+                )
+            )
+        )
+        val rec = ControllerConfigDecoder.decode(fixture).circuitRecords[502]!!
+        assertEquals(9, rec.flags)
+        assertEquals(3, rec.colorSet)
+        assertEquals(5, rec.colorPosition)
+        assertEquals(7, rec.colorStagger)
+        assertEquals(2, rec.deviceId)
+        assertEquals(60, rec.defaultRuntimeSeconds)
+    }
+
+    @Test
+    fun clientRetainsCircuitRecords_survivesMalformedRefresh_clearsOnDisconnect() {
+        val client = ScreenLogicClient(
+            com.pentaircontrol.pool.data.GatewayInfo("t", "127.0.0.1", 80),
+            ""
+        )
+        client.applyControllerConfig(
+            ControllerConfigDecoder.buildFixture(
+                circuits = emptyList(),
+                records = listOf(record(505, "Pool", function = 2, deviceId = 4))
+            )
+        )
+        assertEquals(2, client.circuitConfigRecords()[505]!!.functionCode)
+
+        // A later malformed refresh must not erase learned records.
+        client.applyControllerConfig(ByteArray(4))
+        assertEquals(4, client.circuitConfigRecords()[505]!!.deviceId)
+
+        kotlinx.coroutines.runBlocking { client.disconnect() }
+        assertTrue(client.circuitConfigRecords().isEmpty())
+    }
+
+    @Test
+    fun colorTableValues_neverBecomeCircuitRecordNames() {
+        val fixture = ControllerConfigDecoder.buildFixture(
+            circuits = emptyList(),
+            colors = listOf("Cyan", "Green"),
+            records = listOf(
+                record(502, "Pool Light", function = 16, iface = 4),
+                record(505, "Pool", function = 2, iface = 0)
+            )
+        )
+        val decoded = ControllerConfigDecoder.decode(fixture)
+        assertEquals(2, decoded.circuitRecords.size)
+        assertTrue(decoded.circuitRecords.values.none {
+            it.configuredName.equals("Cyan", true) || it.configuredName.equals("Green", true)
+        })
+        assertTrue(decoded.colorNames.any { it.equals("Cyan", true) })
+    }
 }

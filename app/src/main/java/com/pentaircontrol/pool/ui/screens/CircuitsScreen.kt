@@ -49,7 +49,8 @@ fun CircuitsScreen(
     pendingCircuits: Map<CircuitId, Boolean?>,
     onToggle: (CircuitId, Boolean) -> Unit
 ) {
-    val circuits = site.circuits
+    // Controller-hidden circuits stay out of Equipment (they remain in Diagnostics).
+    val circuits = com.pentaircontrol.pool.ui.presentation.equipmentCircuits(site)
     if (circuits.isEmpty()) {
         EmptyState(
             icon = Icons.Outlined.Tune,

@@ -291,7 +291,8 @@ class ScreenLogicAdapter : PoolSystemAdapter, ControllerPreferenceIdentityProvid
         return ScreenLogicMapper.toDomain(
             status,
             activePath,
-            temperatureUnit = unit
+            temperatureUnit = unit,
+            circuitConfig = c.circuitConfigRecords()
         ).copy(temperatureUnitSource = unitSource)
     }
 

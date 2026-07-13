@@ -4,7 +4,9 @@ import com.pentaircontrol.pool.domain.BodyId
 import com.pentaircontrol.pool.domain.BodyKind
 import com.pentaircontrol.pool.domain.BodyState
 import com.pentaircontrol.pool.domain.CircuitId
+import com.pentaircontrol.pool.domain.CircuitRole
 import com.pentaircontrol.pool.domain.CircuitState
+import com.pentaircontrol.pool.domain.CircuitVisibility
 import com.pentaircontrol.pool.domain.DomainCommandKind
 import com.pentaircontrol.pool.domain.LightActionCategory
 import com.pentaircontrol.pool.domain.LightProgram
@@ -114,6 +116,117 @@ class DashboardPresentationTest {
             capabilities = SystemCapabilities(heatCapableBodies = setOf(BodyId("b:pool")))
         )
         assertTrue(hasHeatControls(heatCapable))
+    }
+
+    // ——— Phase 1.5.2: duplicate-safe Home, visibility-aware surfaces ———
+
+    private fun siteWith(vararg circuits: CircuitState) = poolOnlySite().copy(
+        circuits = circuits.toList(),
+        capabilities = SystemCapabilities(
+            commandKinds = setOf(DomainCommandKind.SET_CIRCUIT),
+            controllableCircuits = circuits
+                .filter { it.visibility != CircuitVisibility.HIDDEN }
+                .map { it.id }.toSet()
+        )
+    )
+
+    @Test
+    fun home_showsOnlyOnePrimaryPoolQuickControl() {
+        // Frankie's controller: two distinct circuits both filling the Pool role.
+        val pool = CircuitState(
+            CircuitId("sl:505"), "Pool", isOn = false, role = CircuitRole.POOL
+        )
+        val poolHigh = CircuitState(
+            CircuitId("sl:508"), "Pool High", isOn = false, role = CircuitRole.POOL
+        )
+        val spa = CircuitState(CircuitId("sl:500"), "Spa", isOn = true, role = CircuitRole.SPA)
+        val site = siteWith(pool, poolHigh, spa)
+
+        val quick = quickControlCircuits(site)
+        assertEquals(
+            "exactly one Pool-role quick control",
+            1,
+            quick.count { it.role == CircuitRole.POOL }
+        )
+        // The metadata-confirmed clean name wins the Home slot; the exact original
+        // CircuitId is the command target.
+        assertEquals(CircuitId("sl:505"), quick.first { it.role == CircuitRole.POOL }.id)
+        // The other circuit is not lost — it remains in Equipment.
+        assertTrue(equipmentCircuits(site).any { it.id == CircuitId("sl:508") })
+        // No duplicated ids — one switch can never fan out to multiple circuits.
+        assertEquals(quick.size, quick.map { it.id }.toSet().size)
+    }
+
+    @Test
+    fun home_nameInferredDuplicates_alsoCollapse_whenMetadataAbsent() {
+        val a = CircuitState(CircuitId("sl:600"), "Pool", isOn = false)
+        val b = CircuitState(CircuitId("sl:601"), "Pool · Circuit 601", isOn = false)
+        val site = siteWith(a, b)
+        val quick = quickControlCircuits(site)
+        assertEquals(1, quick.size)
+        assertEquals(CircuitId("sl:600"), quick[0].id)
+        assertEquals(2, equipmentCircuits(site).size)
+    }
+
+    @Test
+    fun hiddenCircuits_neverAppearAnywhereButDiagnostics() {
+        val hidden = CircuitState(
+            CircuitId("sl:519"), "AuxEx", isOn = true,
+            visibility = CircuitVisibility.HIDDEN
+        )
+        val spa = CircuitState(CircuitId("sl:500"), "Spa", isOn = true, role = CircuitRole.SPA)
+        val site = siteWith(hidden, spa)
+
+        assertTrue(quickControlCircuits(site).none { it.id == hidden.id })
+        assertTrue(equipmentCircuits(site).none { it.id == hidden.id })
+        assertTrue(runningCircuits(site).none { it.id == hidden.id })
+        // Still present on the snapshot itself for the Diagnostics screen.
+        assertTrue(site.circuits.any { it.id == hidden.id })
+    }
+
+    @Test
+    fun equipmentOnlyCircuits_stayOffHome_butRemainInEquipment() {
+        val secondPool = CircuitState(
+            CircuitId("sl:510"), "Second Pool", isOn = false,
+            role = CircuitRole.SECOND_POOL,
+            visibility = CircuitVisibility.EQUIPMENT_ONLY
+        )
+        val pool = CircuitState(
+            CircuitId("sl:505"), "Pool", isOn = false, role = CircuitRole.POOL
+        )
+        val site = siteWith(pool, secondPool)
+        assertTrue(quickControlCircuits(site).none { it.id == secondPool.id })
+        assertTrue(equipmentCircuits(site).any { it.id == secondPool.id })
+    }
+
+    @Test
+    fun home_showsOnlyOneSpa_andOneCleaner_quickControl() {
+        val spaA = CircuitState(CircuitId("sl:500"), "Spa", isOn = true, role = CircuitRole.SPA)
+        val spaB = CircuitState(CircuitId("sl:503"), "Spa Jets", isOn = true, role = CircuitRole.SPA)
+        val cleanerA = CircuitState(
+            CircuitId("sl:504"), "Cleaner", isOn = false, role = CircuitRole.CLEANER
+        )
+        val cleanerB = CircuitState(
+            CircuitId("sl:507"), "Floor Cleaner", isOn = false, role = CircuitRole.CLEANER
+        )
+        val site = siteWith(spaA, spaB, cleanerA, cleanerB)
+        val quick = quickControlCircuits(site)
+        assertEquals(1, quick.count { it.role == CircuitRole.SPA })
+        assertEquals(1, quick.count { it.role == CircuitRole.CLEANER })
+        // Losers stay in Equipment.
+        assertEquals(4, equipmentCircuits(site).size)
+    }
+
+    @Test
+    fun quickControls_preserveOriginalCircuitIds() {
+        val pool = CircuitState(CircuitId("sl:505"), "Pool", isOn = false, role = CircuitRole.POOL)
+        val cleaner = CircuitState(
+            CircuitId("sl:504"), "Cleaner", isOn = false, role = CircuitRole.CLEANER
+        )
+        val site = siteWith(pool, cleaner)
+        val quick = quickControlCircuits(site)
+        assertTrue(quick.all { q -> site.circuits.any { it.id == q.id } })
+        assertEquals(quick.map { it.id }.toSet().size, quick.size)
     }
 
     @Test

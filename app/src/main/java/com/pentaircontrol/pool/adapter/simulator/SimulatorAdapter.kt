@@ -7,6 +7,7 @@ import com.pentaircontrol.pool.domain.BodyState
 import com.pentaircontrol.pool.domain.Capability
 import com.pentaircontrol.pool.domain.ChemistrySnapshot
 import com.pentaircontrol.pool.domain.CircuitId
+import com.pentaircontrol.pool.domain.CircuitRole
 import com.pentaircontrol.pool.domain.CircuitState
 import com.pentaircontrol.pool.domain.ConnectionPath
 import com.pentaircontrol.pool.domain.ConnectionStatus
@@ -318,12 +319,24 @@ class SimulatorAdapter(
             }
             val circuits = if (config.supportCircuits) {
                 listOf(
-                    CircuitState(circuitId("spa"), "Spa", isOn = true),
+                    CircuitState(circuitId("spa"), "Spa", isOn = true, role = CircuitRole.SPA),
                     CircuitState(circuitId("waterfall"), "Waterfall", isOn = false),
-                    CircuitState(circuitId("pool_light"), "Pool Light", isOn = true),
-                    CircuitState(circuitId("spa_light"), "Spa Light", isOn = true),
-                    CircuitState(circuitId("cleaner"), "Cleaner", isOn = false),
-                    CircuitState(circuitId("pool_low"), "Pool Low", isOn = true)
+                    CircuitState(
+                        circuitId("pool_light"), "Pool Light", isOn = true,
+                        role = CircuitRole.LIGHT
+                    ),
+                    CircuitState(
+                        circuitId("spa_light"), "Spa Light", isOn = true,
+                        role = CircuitRole.LIGHT
+                    ),
+                    CircuitState(
+                        circuitId("cleaner"), "Cleaner", isOn = false,
+                        role = CircuitRole.CLEANER
+                    ),
+                    CircuitState(
+                        circuitId("pool_low"), "Pool Low", isOn = true,
+                        role = CircuitRole.POOL
+                    )
                 )
             } else emptyList()
 

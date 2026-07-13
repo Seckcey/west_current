@@ -1,6 +1,8 @@
 package com.pentaircontrol.pool.ui.presentation
 
+import com.pentaircontrol.pool.domain.CircuitRole
 import com.pentaircontrol.pool.domain.CircuitState
+import com.pentaircontrol.pool.domain.CircuitVisibility
 import com.pentaircontrol.pool.domain.DomainCommandKind
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.TemperatureUnit
@@ -18,30 +20,78 @@ fun needsTemperatureUnitConfirmation(site: SiteSnapshot): Boolean =
     site.temperatureUnit == TemperatureUnit.UNKNOWN
 
 /**
- * Everyday quick controls for the dashboard: only circuits the system reports as
- * controllable, favoring pool/spa and currently running equipment. Returns empty
- * when circuit control isn't supported — the section should then be hidden.
+ * Everyday quick controls for the dashboard. Home is a convenience surface, not
+ * the full equipment inventory:
+ * - Only PRIMARY-visibility, controllable, capability-declared circuits qualify
+ *   (hidden and equipment-only circuits can never become quick controls).
+ * - At most ONE control per everyday role (Pool / Spa / Cleaner). Two distinct
+ *   circuits that both fill the Pool role produce a single Pool card; the other
+ *   circuit remains available in Equipment.
+ * - Each returned entry is one circuit with its own original [CircuitState.id] —
+ *   controls are never merged into a multi-circuit switch.
+ * Returns empty when circuit control isn't supported.
  */
 fun quickControlCircuits(site: SiteSnapshot, max: Int = 4): List<CircuitState> {
     if (!site.capabilities.supports(DomainCommandKind.SET_CIRCUIT)) return emptyList()
-    val controllable = site.circuits.filter {
-        it.isControllable && it.id in site.capabilities.controllableCircuits
+    val eligible = site.circuits.filter {
+        it.isControllable &&
+            it.id in site.capabilities.controllableCircuits &&
+            it.visibility == CircuitVisibility.PRIMARY
     }
-    fun priority(c: CircuitState): Int {
-        val name = c.displayName.lowercase()
-        return when {
-            "pool" in name && "light" !in name -> 0
-            "spa" in name && "light" !in name -> 1
-            c.isOn -> 2
-            else -> 3
-        }
+
+    val result = mutableListOf<CircuitState>()
+    val everydayRoles = listOf(CircuitRole.POOL, CircuitRole.SPA, CircuitRole.CLEANER)
+    for (slot in everydayRoles) {
+        val pick = eligible
+            .filter { effectiveQuickRole(it) == slot }
+            // Metadata-confirmed role beats a name-inferred one; then the cleanest
+            // (undecorated) display name, so Home never shows technical suffixes.
+            .sortedWith(compareBy({ if (it.role == slot) 0 else 1 }, { it.displayName }))
+            .firstOrNull()
+        if (pick != null) result += pick
     }
-    return controllable.sortedWith(compareBy({ priority(it) }, { it.displayName })).take(max)
+
+    fun fillPriority(c: CircuitState): Int = if (c.isOn) 0 else 1
+    val taken = result.map { it.id }.toSet()
+    val rest = eligible
+        .filter { it.id !in taken && effectiveQuickRole(it) == null }
+        .sortedWith(compareBy({ fillPriority(it) }, { it.displayName }))
+    for (c in rest) {
+        if (result.size >= max) break
+        result += c
+    }
+    return result.take(max)
 }
 
-/** Circuits currently running, in plain language order. */
+/**
+ * The everyday-role slot a circuit competes for on Home. Adapter-reported roles
+ * win; for GENERIC/OTHER circuits the display name provides a conservative hint
+ * (this is only used to prevent duplicate Home cards — never to merge, hide, or
+ * command circuits).
+ */
+private fun effectiveQuickRole(c: CircuitState): CircuitRole? = when (c.role) {
+    CircuitRole.POOL, CircuitRole.SPA, CircuitRole.CLEANER -> c.role
+    CircuitRole.GENERIC, CircuitRole.OTHER -> {
+        val name = c.displayName.lowercase()
+        when {
+            "pool" in name && "light" !in name -> CircuitRole.POOL
+            "spa" in name && "light" !in name -> CircuitRole.SPA
+            else -> null
+        }
+    }
+    else -> null
+}
+
+/** Circuits currently running, in plain language order (controller-hidden excluded). */
 fun runningCircuits(site: SiteSnapshot): List<CircuitState> =
-    site.circuits.filter { it.isOn }
+    site.circuits.filter { it.isOn && it.visibility != CircuitVisibility.HIDDEN }
+
+/**
+ * Circuits for the Equipment tab: everything real, including equipment-only
+ * secondaries — only controller-hidden (don't-show/invalid) circuits are excluded.
+ */
+fun equipmentCircuits(site: SiteSnapshot): List<CircuitState> =
+    site.circuits.filter { it.visibility != CircuitVisibility.HIDDEN }
 
 /** True when any body reports active heating. */
 fun heatingActive(site: SiteSnapshot): Boolean = site.bodies.any { it.heatActive }

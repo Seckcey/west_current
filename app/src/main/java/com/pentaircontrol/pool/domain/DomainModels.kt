@@ -277,12 +277,58 @@ data class BodyState(
     val supportsHeat: Boolean = true
 )
 
+/**
+ * Vendor-neutral semantic role of a circuit, derived by the owning adapter from
+ * controller-reported metadata. Never parsed from names or protocol IDs in
+ * domain/UI code.
+ */
+enum class CircuitRole {
+    POOL,
+    SECOND_POOL,
+    SPA,
+    SECOND_SPA,
+    CLEANER,
+    LIGHT,
+    VALVE,
+    SPILLWAY,
+    FEATURE,
+    GENERIC,
+    OTHER
+}
+
+/**
+ * Where a circuit may be presented. Decided conservatively by the adapter:
+ * - [HIDDEN] only when the controller explicitly marks it don't-show/invalid.
+ *   (Same-ID duplicate records never reach the domain at all — the adapter
+ *   collapses them to the first record and notes the collapse in diagnostics.)
+ * - [EQUIPMENT_ONLY] for secondary variants (and technically-suffixed duplicate
+ *   labels) that shouldn't be everyday quick controls but remain real,
+ *   addressable hardware.
+ * - [PRIMARY] otherwise. Distinct circuit IDs are never merged.
+ */
+enum class CircuitVisibility {
+    PRIMARY,
+    EQUIPMENT_ONLY,
+    HIDDEN
+}
+
 data class CircuitState(
     val id: CircuitId,
     val displayName: String,
     val isOn: Boolean,
     val isControllable: Boolean = true,
-    val hasDelay: Boolean = false
+    val hasDelay: Boolean = false,
+    /** Semantic role from controller metadata; GENERIC when unreported. */
+    val role: CircuitRole = CircuitRole.GENERIC,
+    /** Conservative presentation decision; PRIMARY when unreported. */
+    val visibility: CircuitVisibility = CircuitVisibility.PRIMARY,
+    /** Raw controller-configured name before disambiguation, when known. */
+    val configuredName: String? = null,
+    /**
+     * Adapter-composed technical description (protocol ID, interface group,
+     * device ID, …) for the Diagnostics screen only. Never credentials.
+     */
+    val technicalDetail: String? = null
 )
 
 data class ChemistrySnapshot(
