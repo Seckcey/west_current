@@ -77,9 +77,18 @@ object AesGcmVaultEnvelope {
         buf.get(iv)
         val ciphertext = ByteArray(buf.remaining())
         buf.get(ciphertext)
-        return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val cipher = try {
+            Cipher.getInstance("AES/GCM/NoPadding")
+        } catch (e: Exception) {
+            throw VaultException(VaultHealth.LOCKED_OR_UNAVAILABLE, "Cipher unavailable", e)
+        }
+        try {
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+        } catch (e: Exception) {
+            // Cipher.init failures are not authentication-tag failures.
+            throw VaultException(VaultHealth.KEY_INVALIDATED, "Cipher init failed", e)
+        }
+        return try {
             cipher.updateAAD(AAD_STRING.toByteArray(Charsets.UTF_8))
             cipher.doFinal(ciphertext)
         } catch (e: Exception) {

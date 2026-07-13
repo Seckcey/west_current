@@ -98,12 +98,18 @@ fun ConnectScreen(
     savedPoolsState: SavedPoolsListState = SavedPoolsListState.Available(emptyList()),
     passwordPrompt: SavedPoolPasswordPrompt? = null,
     onConnectSavedPool: (SavedPoolId) -> Unit = {},
-    onSubmitSavedPassword: (SavedPoolId, String, Boolean) -> Unit = { _, _, _ -> },
+    onSubmitSavedPassword: (SavedPoolId, String, Boolean, Int) -> Unit = { _, _, _, _ -> },
     onDismissPasswordPrompt: () -> Unit = {},
     onRenameSavedPool: (SavedPoolId, String) -> Unit = { _, _ -> },
     onDeleteSavedPool: (SavedPoolId) -> Unit = {},
     onRetryVault: () -> Unit = {},
-    onResetVault: () -> Unit = {}
+    onResetVault: () -> Unit = {},
+    localRecovery: com.pentaircontrol.pool.savedpools.LocalRecoveryState =
+        com.pentaircontrol.pool.savedpools.LocalRecoveryState.Idle,
+    onStartLocalRecovery: (SavedPoolId) -> Unit = {},
+    onConnectRecoveredGateway: (SavedPoolId, DiscoveredGateway, String, Boolean) -> Unit =
+        { _, _, _, _ -> },
+    onDismissLocalRecovery: () -> Unit = {}
 ) {
     var expanded by rememberSaveable { mutableStateOf<ConnectChoice?>(null) }
     var showAppearanceDialog by remember { mutableStateOf(false) }
@@ -206,6 +212,14 @@ fun ConnectScreen(
                 }
             }
 
+            LocalRecoverySection(
+                state = localRecovery,
+                busy = busy,
+                onFind = onStartLocalRecovery,
+                onConnectGateway = onConnectRecoveredGateway,
+                onDismiss = onDismissLocalRecovery
+            )
+
             ConnectOptionCard(
                 icon = Icons.Outlined.Search,
                 title = "Find my pool",
@@ -306,8 +320,11 @@ fun ConnectScreen(
     passwordPrompt?.let { prompt ->
         SavedPasswordDialog(
             displayName = prompt.displayName,
+            replacing = prompt.replacingFailedStoredPassword,
             onSubmit = { password, remember ->
-                onSubmitSavedPassword(prompt.profileId, password, remember)
+                onSubmitSavedPassword(
+                    prompt.profileId, password, remember, prompt.requestEpoch
+                )
             },
             onDismiss = onDismissPasswordPrompt
         )
@@ -510,8 +527,96 @@ private fun VaultUnreadableCard(onRetry: () -> Unit, onReset: () -> Unit) {
 }
 
 @Composable
+private fun LocalRecoverySection(
+    state: com.pentaircontrol.pool.savedpools.LocalRecoveryState,
+    busy: Boolean,
+    onFind: (SavedPoolId) -> Unit,
+    onConnectGateway: (SavedPoolId, DiscoveredGateway, String, Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    when (state) {
+        is com.pentaircontrol.pool.savedpools.LocalRecoveryState.Idle -> Unit
+        is com.pentaircontrol.pool.savedpools.LocalRecoveryState.NeedsDiscovery -> {
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+                ),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(
+                        "Couldn't reach the saved local address",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        state.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "Find on Wi‑Fi searches this network only when you ask. " +
+                            "WestCurrent will not log into every device automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(top = 8.dp)
+                    ) {
+                        Button(
+                            onClick = { onFind(state.profileId) },
+                            enabled = !busy,
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) { Text("Find on Wi‑Fi") }
+                        TextButton(onClick = onDismiss) { Text("Dismiss") }
+                    }
+                }
+            }
+        }
+        is com.pentaircontrol.pool.savedpools.LocalRecoveryState.Discovering -> {
+            Text(
+                "Searching this Wi‑Fi…",
+                modifier = Modifier.padding(bottom = 12.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        is com.pentaircontrol.pool.savedpools.LocalRecoveryState.GatewaysFound -> {
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("Select a controller", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Only the device you choose will be tried. " +
+                            "The saved controller ID is checked before the connection is kept.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    state.gateways.forEach { gw ->
+                        TextButton(
+                            onClick = {
+                                onConnectGateway(state.profileId, gw, "", false)
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(gw.displayName)
+                        }
+                    }
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SavedPasswordDialog(
     displayName: String,
+    replacing: Boolean = false,
     onSubmit: (password: String, remember: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -523,7 +628,12 @@ private fun SavedPasswordDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Enter the pool password. The system code and address are already saved.",
+                    if (replacing) {
+                        "The saved password wasn't accepted. Enter a replacement. " +
+                            "The old password stays until a new connection succeeds."
+                    } else {
+                        "Enter the pool password. The system code and address are already saved."
+                    },
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
@@ -799,8 +909,10 @@ private fun RemoteSection(
     busy: Boolean,
     onRemoteConnect: (String, String, ConnectSaveOptions) -> Unit
 ) {
-    var systemCode by rememberSaveable { mutableStateOf("") }
+    // System code is a credential — never rememberSaveable (process death must not restore it).
+    var systemCode by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var revealSystemCode by remember { mutableStateOf(false) }
     var savePool by rememberSaveable { mutableStateOf(false) }
     var rememberPassword by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -815,9 +927,17 @@ private fun RemoteSection(
             onValueChange = { systemCode = it.uppercase() },
             label = { Text("System code") },
             placeholder = { Text("A1-B2-C3") },
+            visualTransformation = if (revealSystemCode) {
+                androidx.compose.ui.text.input.VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
+        TextButton(onClick = { revealSystemCode = !revealSystemCode }) {
+            Text(if (revealSystemCode) "Hide system code" else "Show system code")
+        }
         OutlinedTextField(
             value = password,
             onValueChange = { password = it },
@@ -859,8 +979,9 @@ private fun ManualSection(
     busy: Boolean,
     onManualConnect: (String, Int, String, ConnectSaveOptions) -> Unit
 ) {
-    var ip by rememberSaveable { mutableStateOf("") }
-    var port by rememberSaveable { mutableStateOf("80") }
+    // Local address/port are connection material — never rememberSaveable.
+    var ip by remember { mutableStateOf("") }
+    var port by remember { mutableStateOf("80") }
     var password by remember { mutableStateOf("") }
     var savePool by rememberSaveable { mutableStateOf(false) }
     var rememberPassword by rememberSaveable { mutableStateOf(false) }

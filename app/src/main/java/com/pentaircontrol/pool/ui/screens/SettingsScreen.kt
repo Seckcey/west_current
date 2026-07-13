@@ -46,9 +46,11 @@ import com.pentaircontrol.pool.domain.ConnectionStatus
 import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.domain.TemperatureUnitSource
+import com.pentaircontrol.pool.savedpools.PasswordStatus
 import com.pentaircontrol.pool.savedpools.SavedPoolId
 import com.pentaircontrol.pool.savedpools.SavedPoolSummary
 import com.pentaircontrol.pool.savedpools.SavedPoolsListState
+import com.pentaircontrol.pool.savedpools.SavedRouteKind
 import com.pentaircontrol.pool.ui.components.rememberNowMs
 import com.pentaircontrol.pool.ui.presentation.lastUpdatedText
 import com.pentaircontrol.pool.ui.presentation.summarizeConnection
@@ -79,6 +81,7 @@ fun SettingsScreen(
     onDeleteSavedPool: (SavedPoolId) -> Unit = {},
     onSaveCurrentPool: () -> Unit = {},
     onMarkPreferred: (SavedPoolId) -> Unit = {},
+    onForgetRememberedPassword: (SavedPoolId, SavedRouteKind) -> Unit = { _, _ -> },
     onResetVault: () -> Unit = {},
     vaultDiagnostics: String? = null
 ) {
@@ -244,6 +247,7 @@ fun SettingsScreen(
             onDelete = onDeleteSavedPool,
             onSaveCurrent = onSaveCurrentPool,
             onMarkPreferred = onMarkPreferred,
+            onForgetPassword = onForgetRememberedPassword,
             onResetVault = onResetVault
         )
 
@@ -460,6 +464,7 @@ private fun SavedPoolsSettingsCard(
     onDelete: (SavedPoolId) -> Unit,
     onSaveCurrent: () -> Unit,
     onMarkPreferred: (SavedPoolId) -> Unit,
+    onForgetPassword: (SavedPoolId, SavedRouteKind) -> Unit = { _, _ -> },
     onResetVault: () -> Unit
 ) {
     var renameId by remember { mutableStateOf<SavedPoolId?>(null) }
@@ -520,7 +525,16 @@ private fun SavedPoolsSettingsCard(
                                 renameName = pool.displayName
                             },
                             onRemove = { removeId = pool.id to pool.displayName },
-                            onPrefer = { onMarkPreferred(pool.id) }
+                            onPrefer = { onMarkPreferred(pool.id) },
+                            onForgetPassword = {
+                                // Prefer remote if present; otherwise local.
+                                val kind = if (pool.hasRemoteRoute) {
+                                    SavedRouteKind.SCREENLOGIC_REMOTE
+                                } else {
+                                    SavedRouteKind.SCREENLOGIC_LOCAL
+                                }
+                                onForgetPassword(pool.id, kind)
+                            }
                         )
                         HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
                     }
@@ -612,7 +626,8 @@ private fun SavedPoolManageRow(
     pool: SavedPoolSummary,
     onRename: () -> Unit,
     onRemove: () -> Unit,
-    onPrefer: () -> Unit
+    onPrefer: () -> Unit,
+    onForgetPassword: () -> Unit = {}
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Text(pool.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -620,15 +635,26 @@ private fun SavedPoolManageRow(
             buildString {
                 append(pool.routeKindLabel)
                 if (pool.hasLocalRoute && pool.hasRemoteRoute) append(" · local + remote")
-                append(" · ")
-                append(if (pool.passwordRequired) "Password required" else "Ready to connect")
+                if (pool.isPreferred) append(" · preferred")
             },
             style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            when (pool.passwordStatus) {
+                PasswordStatus.REMEMBERED -> "Password remembered"
+                PasswordStatus.REQUIRED -> "Password required"
+                PasswordStatus.NOT_NEEDED -> "No password needed"
+            },
+            style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onClick = onRename) { Text("Rename") }
             TextButton(onClick = onPrefer) { Text("Prefer") }
+            if (pool.passwordStatus == PasswordStatus.REMEMBERED) {
+                TextButton(onClick = onForgetPassword) { Text("Forget password") }
+            }
             TextButton(onClick = onRemove) { Text("Remove") }
         }
     }

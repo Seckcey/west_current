@@ -8,7 +8,8 @@ import kotlinx.coroutines.withContext
 /**
  * Production wiring for the encrypted saved-pools vault.
  *
- * Vault path: [Context.getNoBackupFilesDir] / [AtomicVaultFileStore.VAULT_FILE_NAME]
+ * Vault path: [Context.getNoBackupFilesDir] / [SimulatedAtomicVaultFileStore.VAULT_FILE_NAME]
+ * Store: [AndroidAtomicVaultFileStore] (platform AtomicFile)
  * Cipher: Android Keystore AES-256-GCM, alias [AndroidKeystoreVaultCipher.KEY_ALIAS]
  */
 object SavedPoolRepositoryFactory {
@@ -19,7 +20,7 @@ object SavedPoolRepositoryFactory {
     ): ProductionSavedPools {
         val appContext = context.applicationContext
         val cipher = AndroidKeystoreVaultCipher()
-        val store = AtomicVaultFileStore(appContext.noBackupFilesDir)
+        val store = AndroidAtomicVaultFileStore(appContext.noBackupFilesDir)
         val repository = DefaultSavedPoolRepository(
             cipher = cipher,
             store = store,
@@ -33,7 +34,6 @@ object SavedPoolRepositoryFactory {
         )
     }
 
-    /** Suspend helpers that force IO dispatcher for Keystore / disk. */
     suspend fun <T> onIo(block: suspend () -> T): T =
         withContext(Dispatchers.IO) { block() }
 }
@@ -41,10 +41,10 @@ object SavedPoolRepositoryFactory {
 class ProductionSavedPools(
     val repository: SavedPoolRepository,
     val cipher: AndroidKeystoreVaultCipher,
-    val store: AtomicVaultFileStore
+    val store: AndroidAtomicVaultFileStore
 ) {
     fun diagnosticsVaultPathHint(): String =
-        "noBackupFilesDir/${AtomicVaultFileStore.VAULT_FILE_NAME}"
+        "noBackupFilesDir/${SimulatedAtomicVaultFileStore.VAULT_FILE_NAME}"
 
     fun diagnosticsKeyAlias(): String = AndroidKeystoreVaultCipher.KEY_ALIAS
 

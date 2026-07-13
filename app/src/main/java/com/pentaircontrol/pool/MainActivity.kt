@@ -15,7 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.pentaircontrol.pool.savedpools.AndroidKeystoreVaultCipher
-import com.pentaircontrol.pool.savedpools.AtomicVaultFileStore
+import com.pentaircontrol.pool.savedpools.SimulatedAtomicVaultFileStore
 import com.pentaircontrol.pool.ui.PoolApp
 import com.pentaircontrol.pool.ui.PoolViewModel
 import com.pentaircontrol.pool.ui.PoolViewModelFactory
@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
                     val savedUnit by vm.savedTemperatureUnit.collectAsStateWithLifecycle()
                     val savedPoolsState by vm.savedPoolsState.collectAsStateWithLifecycle()
                     val passwordPrompt by vm.passwordPrompt.collectAsStateWithLifecycle()
+                    val localRecovery by vm.localRecovery.collectAsStateWithLifecycle()
 
                     PoolApp(
                         connection = connection,
@@ -98,20 +99,27 @@ class MainActivity : ComponentActivity() {
                         savedPoolsState = savedPoolsState,
                         passwordPrompt = passwordPrompt,
                         onConnectSavedPool = vm::connectSavedPool,
-                        onSubmitSavedPassword = { id, pass, remember ->
-                            vm.submitSavedPoolPassword(id, pass, remember)
+                        onSubmitSavedPassword = { id, pass, remember, epoch ->
+                            vm.submitSavedPoolPassword(id, pass, remember, epoch)
                         },
                         onDismissPasswordPrompt = vm::dismissPasswordPrompt,
                         onRenameSavedPool = vm::renameSavedPool,
                         onDeleteSavedPool = vm::deleteSavedPool,
                         onSaveCurrentPool = { vm.saveCurrentConnectedPool(rememberPassword = false) },
                         onMarkPreferredSavedPool = vm::markPreferredSavedPool,
+                        onForgetRememberedPassword = vm::forgetRememberedPassword,
                         onRetryVault = vm::refreshSavedPools,
                         onResetVault = vm::resetSavedPoolsVault,
+                        localRecovery = localRecovery,
+                        onStartLocalRecovery = vm::startLocalRecoveryDiscovery,
+                        onConnectRecoveredGateway = { id, gw, pass, remember ->
+                            vm.connectRecoveredGateway(id, gw, pass, remember)
+                        },
+                        onDismissLocalRecovery = vm::dismissLocalRecovery,
                         // Diagnostics only — no secrets, no "show secret" affordance.
                         vaultDiagnostics =
                             "schema=v1 · alias=${AndroidKeystoreVaultCipher.KEY_ALIAS} · " +
-                                "file=${AtomicVaultFileStore.VAULT_FILE_NAME} · noBackup"
+                                "file=${SimulatedAtomicVaultFileStore.VAULT_FILE_NAME} · noBackup"
                     )
                 }
             }

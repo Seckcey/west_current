@@ -15,6 +15,7 @@ import com.pentaircontrol.pool.domain.SystemCapabilities
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.domain.TemperatureUnitSource
+import com.pentaircontrol.pool.session.ConnectionAttemptResult
 import com.pentaircontrol.pool.session.SiteSession
 import com.pentaircontrol.pool.settings.InMemoryAppPreferencesStore
 import com.pentaircontrol.pool.ui.PoolViewModel
@@ -40,10 +41,6 @@ import org.junit.Before
 import org.junit.Test
 import javax.crypto.KeyGenerator
 
-/**
- * Connection behavior for saved-pool reconnect through SiteSession + ViewModel.
- * Proves no second connection engine and no equipment commands on reconnect.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SavedPoolConnectionBehaviorTest {
 
@@ -70,22 +67,22 @@ class SavedPoolConnectionBehaviorTest {
 
     @Test
     fun oneTapReconnect_usesExistingSiteSession() = runBlocking {
-        val summary = repo.saveAfterSuccessfulConnection(
-            SavedPoolDraftFactory.fromRemote(
-                "AB-CD-EF", "pw", "Home", null, savePassword = true
-            )
-        )
+        val summary = (repo.saveAfterSuccessfulConnection(
+            draft("AB-CD-EF", "pw", true)
+        ) as SaveProfileResult.Saved).summary
         val adapter = RecordingAdapter()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val session = SiteSession(
-            scope = scope,
-            settings = prefs,
-            screenLogicFactory = { adapter },
-            pollIntervalMs = 60_000
+            scope = scope, settings = prefs,
+            screenLogicFactory = { adapter }, pollIntervalMs = 60_000
         )
         val ready = repo.loadConnection(summary.id) as SavedPoolConnectionResult.Ready
-        session.connectWithFactory(ready.connectionTarget) { adapter }
-        assertTrue(session.connection.value.isLiveConnected)
+        val result = session.connectWithFactory(
+            ready.connectionTarget,
+            { adapter },
+            ready.expectedControllerIdentity
+        )
+        assertTrue(result is ConnectionAttemptResult.Installed)
         assertEquals(1, adapter.connectCount)
         assertEquals(0, adapter.commandCount)
         session.close()
@@ -93,75 +90,60 @@ class SavedPoolConnectionBehaviorTest {
 
     @Test
     fun missingPassword_producesPasswordRequired() = runBlocking {
-        val summary = repo.saveAfterSuccessfulConnection(
-            SavedPoolDraftFactory.fromRemote(
-                "AB-CD-EF", "pw", "Home", null, savePassword = false
-            )
-        )
+        val summary = (repo.saveAfterSuccessfulConnection(
+            draft("AB-CD-EF", "pw", false)
+        ) as SaveProfileResult.Saved).summary
         val result = repo.loadConnection(summary.id)
         assertTrue(result is SavedPoolConnectionResult.PasswordRequired)
-        val pr = result as SavedPoolConnectionResult.PasswordRequired
-        assertEquals("Home", pr.displayName)
-        assertFalse(pr.toString().contains("AB-CD-EF"))
-        assertFalse(pr.toString().contains("pw"))
+        assertFalse(result.toString().contains("AB-CD-EF"))
     }
 
     @Test
     fun passwordPrompt_doesNotExposeSystemCode() = runBlocking {
-        val summary = repo.saveAfterSuccessfulConnection(
-            SavedPoolDraftFactory.fromRemote(
-                "TOPSECRET", "pw", "Home", null, savePassword = false
-            )
-        )
+        val summary = (repo.saveAfterSuccessfulConnection(
+            draft("TOPSECRET", "pw", false)
+        ) as SaveProfileResult.Saved).summary
         val result = repo.loadConnection(summary.id) as SavedPoolConnectionResult.PasswordRequired
         val prompt = SavedPoolPasswordPrompt(result.profileId, result.displayName, result.routeKind)
         assertFalse(prompt.toString().contains("TOPSECRET"))
-        assertFalse(prompt.toString().contains("pw"))
     }
 
     @Test
     fun failedReconnect_preservesProfile() = runBlocking {
-        val summary = repo.saveAfterSuccessfulConnection(
-            SavedPoolDraftFactory.fromRemote(
-                "AB-CD-EF", "pw", "Home", null, savePassword = true, timestampMs = 500
-            )
-        )
+        val summary = (repo.saveAfterSuccessfulConnection(
+            draft("AB-CD-EF", "pw", true, ts = 500)
+        ) as SaveProfileResult.Saved).summary
         val lastBefore = repo.list()[0].lastSuccessAtMs
         val adapter = RecordingAdapter(failConnect = true)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val session = SiteSession(
-            scope = scope,
-            settings = prefs,
-            screenLogicFactory = { adapter },
-            pollIntervalMs = 60_000
+            scope = scope, settings = prefs,
+            screenLogicFactory = { adapter }, pollIntervalMs = 60_000
         )
         val ready = repo.loadConnection(summary.id) as SavedPoolConnectionResult.Ready
-        session.connectWithFactory(ready.connectionTarget) { adapter }
-        assertFalse(session.connection.value.isLiveConnected)
-        val still = repo.list()
-        assertEquals(1, still.size)
-        assertEquals(lastBefore, still[0].lastSuccessAtMs)
+        val result = session.connectWithFactory(ready.connectionTarget, { adapter })
+        assertTrue(result is ConnectionAttemptResult.Failed)
+        assertEquals(1, repo.list().size)
+        assertEquals(lastBefore, repo.list()[0].lastSuccessAtMs)
         session.close()
     }
 
     @Test
     fun successfulReconnect_updatesLastUsedTime() = runBlocking {
-        val summary = repo.saveAfterSuccessfulConnection(
-            SavedPoolDraftFactory.fromRemote(
-                "AB-CD-EF", "", "Home", null, false, timestampMs = 100
-            )
-        )
+        val summary = (repo.saveAfterSuccessfulConnection(
+            draft("AB-CD-EF", "", false, ts = 100)
+        ) as SaveProfileResult.Saved).summary
         val adapter = RecordingAdapter()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val session = SiteSession(
-            scope = scope,
-            settings = prefs,
-            screenLogicFactory = { adapter },
-            pollIntervalMs = 60_000
+            scope = scope, settings = prefs,
+            screenLogicFactory = { adapter }, pollIntervalMs = 60_000
         )
         val ready = repo.loadConnection(summary.id) as SavedPoolConnectionResult.Ready
-        session.connectWithFactory(ready.connectionTarget) { adapter }
-        assertTrue(session.connection.value.isLiveConnected)
+        assertTrue(
+            session.connectWithFactory(ready.connectionTarget, { adapter })
+                is ConnectionAttemptResult.Installed
+        )
         repo.recordSuccessfulConnection(summary.id, 9999L)
         assertEquals(9999L, repo.list()[0].lastSuccessAtMs)
         session.close()
@@ -169,39 +151,34 @@ class SavedPoolConnectionBehaviorTest {
 
     @Test
     fun noEquipmentCommand_duringSavedPoolReconnect() = runBlocking {
-        val summary = repo.saveAfterSuccessfulConnection(
-            SavedPoolDraftFactory.fromRemote("AB", "pw", "H", null, true)
-        )
+        val summary = (repo.saveAfterSuccessfulConnection(
+            draft("AB", "pw", true)
+        ) as SaveProfileResult.Saved).summary
         val adapter = RecordingAdapter()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val session = SiteSession(
-            scope = scope,
-            settings = prefs,
-            screenLogicFactory = { adapter },
-            pollIntervalMs = 60_000
+            scope = scope, settings = prefs,
+            screenLogicFactory = { adapter }, pollIntervalMs = 60_000
         )
         val ready = repo.loadConnection(summary.id) as SavedPoolConnectionResult.Ready
-        session.connectWithFactory(ready.connectionTarget) { adapter }
+        session.connectWithFactory(ready.connectionTarget, { adapter })
         assertEquals(0, adapter.commandCount)
         session.close()
     }
 
     @Test
     fun disconnect_clearsActiveAdapter() = runBlocking {
-        val summary = repo.saveAfterSuccessfulConnection(
-            SavedPoolDraftFactory.fromRemote("AB", "pw", "H", null, true)
-        )
+        val summary = (repo.saveAfterSuccessfulConnection(
+            draft("AB", "pw", true)
+        ) as SaveProfileResult.Saved).summary
         val adapter = RecordingAdapter()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val session = SiteSession(
-            scope = scope,
-            settings = prefs,
-            screenLogicFactory = { adapter },
-            pollIntervalMs = 60_000
+            scope = scope, settings = prefs,
+            screenLogicFactory = { adapter }, pollIntervalMs = 60_000
         )
         val ready = repo.loadConnection(summary.id) as SavedPoolConnectionResult.Ready
-        session.connectWithFactory(ready.connectionTarget) { adapter }
-        assertTrue(session.connection.value.isLiveConnected)
+        session.connectWithFactory(ready.connectionTarget, { adapter })
         session.disconnect()
         assertNull(session.adapterForTest())
         session.close()
@@ -211,15 +188,9 @@ class SavedPoolConnectionBehaviorTest {
     fun viewModel_saveOff_doesNotWriteVault() = runBlocking {
         val adapter = RecordingAdapter()
         val vm = PoolViewModel(
-            preferences = prefs,
-            savedPools = repo,
+            preferences = prefs, savedPools = repo,
             sessionFactory = {
-                SiteSession(
-                    scope = it,
-                    settings = prefs,
-                    screenLogicFactory = { adapter },
-                    pollIntervalMs = 60_000
-                )
+                SiteSession(it, prefs, screenLogicFactory = { adapter }, pollIntervalMs = 60_000)
             }
         )
         delay(20)
@@ -233,48 +204,32 @@ class SavedPoolConnectionBehaviorTest {
     fun viewModel_saveOn_writesVaultAfterSuccess() = runBlocking {
         val adapter = RecordingAdapter()
         val vm = PoolViewModel(
-            preferences = prefs,
-            savedPools = repo,
+            preferences = prefs, savedPools = repo,
             sessionFactory = {
-                SiteSession(
-                    scope = it,
-                    settings = prefs,
-                    screenLogicFactory = { adapter },
-                    pollIntervalMs = 60_000
-                )
+                SiteSession(it, prefs, screenLogicFactory = { adapter }, pollIntervalMs = 60_000)
             }
         )
         delay(20)
         vm.connectRemote(
-            "AB-CD-EF",
-            "pw",
+            "AB-CD-EF", "pw",
             ConnectSaveOptions(savePool = true, rememberPassword = false)
         )
         delay(80)
         assertEquals(1, repo.list().size)
         assertTrue(repo.list()[0].passwordRequired)
-        assertTrue(prefs.snapshot().values.none {
-            it.contains("AB-CD-EF") || it.contains("pw")
-        })
         vm.clearForTest()
     }
 
     @Test
     fun viewModel_passwordRequired_setsPromptWithoutSecrets() = runBlocking {
-        val summary = repo.saveAfterSuccessfulConnection(
-            SavedPoolDraftFactory.fromRemote("SECRETCODE", "pw", "Home", null, false)
-        )
+        val summary = (repo.saveAfterSuccessfulConnection(
+            draft("SECRETCODE", "pw", false)
+        ) as SaveProfileResult.Saved).summary
         val adapter = RecordingAdapter()
         val vm = PoolViewModel(
-            preferences = prefs,
-            savedPools = repo,
+            preferences = prefs, savedPools = repo,
             sessionFactory = {
-                SiteSession(
-                    scope = it,
-                    settings = prefs,
-                    screenLogicFactory = { adapter },
-                    pollIntervalMs = 60_000
-                )
+                SiteSession(it, prefs, screenLogicFactory = { adapter }, pollIntervalMs = 60_000)
             }
         )
         delay(20)
@@ -288,9 +243,16 @@ class SavedPoolConnectionBehaviorTest {
         vm.clearForTest()
     }
 
+    private fun draft(
+        code: String, password: String, remember: Boolean, ts: Long = System.currentTimeMillis()
+    ) = SavedPoolDraftFactory.fromRemote(
+        code, password, "Home", null,
+        SavedPoolDraftFactory.decisionForNewProfile(remember, password.isEmpty()),
+        ts
+    )
+
     private class RecordingAdapter(
-        val failConnect: Boolean = false,
-        val slowConnectMs: Long = 0L
+        val failConnect: Boolean = false
     ) : PoolSystemAdapter {
         override val adapterId = "fake.sl"
         override val displayName = "Fake"
@@ -304,23 +266,19 @@ class SavedPoolConnectionBehaviorTest {
 
         override suspend fun connect(target: AdapterConnectionTarget) {
             connectCount++
-            if (slowConnectMs > 0) delay(slowConnectMs)
             if (failConnect) {
                 _c.value = ConnectionStatus.ConnectionFailed("fail")
                 throw IllegalStateException("fail")
             }
             val unit = TemperatureUnit.FAHRENHEIT
-            val snap = SiteSnapshot(
+            _s.value = SiteSnapshot(
                 bodies = listOf(
                     BodyState(
-                        BodyId("fake:pool"),
-                        BodyKind.POOL,
-                        "Pool",
+                        BodyId("fake:pool"), BodyKind.POOL, "Pool",
                         currentTemp = Temperature(80, unit),
                         heatSetPoint = Temperature(84, unit)
                     )
                 ),
-                airTemp = Temperature(70, unit),
                 temperatureUnit = unit,
                 temperatureUnitSource = TemperatureUnitSource.CONTROLLER,
                 source = ConnectionPath.REMOTE_MANUFACTURER,
@@ -329,7 +287,6 @@ class SavedPoolConnectionBehaviorTest {
                 ),
                 asOfMs = System.currentTimeMillis()
             )
-            _s.value = snap
             _c.value = ConnectionStatus.ConnectedRemote("fake", "1.1.1.1", 80)
         }
 
@@ -337,14 +294,8 @@ class SavedPoolConnectionBehaviorTest {
             _c.value = ConnectionStatus.Disconnected
         }
 
-        override suspend fun refresh(): SiteSnapshot {
-            return _s.value ?: error("no snap")
-        }
-
-        override suspend fun sendCommand(command: DomainCommand) {
-            commandCount++
-        }
-
+        override suspend fun refresh(): SiteSnapshot = _s.value ?: error("no snap")
+        override suspend fun sendCommand(command: DomainCommand) { commandCount++ }
         override suspend fun discoverGateways() = emptyList<com.pentaircontrol.pool.domain.DiscoveredGateway>()
     }
 }

@@ -56,6 +56,7 @@ import com.pentaircontrol.pool.domain.SiteSnapshot
 import com.pentaircontrol.pool.domain.Temperature
 import com.pentaircontrol.pool.domain.TemperatureUnit
 import com.pentaircontrol.pool.savedpools.ConnectSaveOptions
+import com.pentaircontrol.pool.savedpools.LocalRecoveryState
 import com.pentaircontrol.pool.savedpools.SavedPoolId
 import com.pentaircontrol.pool.savedpools.SavedPoolPasswordPrompt
 import com.pentaircontrol.pool.savedpools.SavedPoolsListState
@@ -122,15 +123,22 @@ fun PoolApp(
     savedPoolsState: SavedPoolsListState = SavedPoolsListState.Available(emptyList()),
     passwordPrompt: SavedPoolPasswordPrompt? = null,
     onConnectSavedPool: (SavedPoolId) -> Unit = {},
-    onSubmitSavedPassword: (SavedPoolId, String, Boolean) -> Unit = { _, _, _ -> },
+    onSubmitSavedPassword: (SavedPoolId, String, Boolean, Int) -> Unit = { _, _, _, _ -> },
     onDismissPasswordPrompt: () -> Unit = {},
     onRenameSavedPool: (SavedPoolId, String) -> Unit = { _, _ -> },
     onDeleteSavedPool: (SavedPoolId) -> Unit = {},
     onSaveCurrentPool: () -> Unit = {},
     onMarkPreferredSavedPool: (SavedPoolId) -> Unit = {},
+    onForgetRememberedPassword: (SavedPoolId, com.pentaircontrol.pool.savedpools.SavedRouteKind) -> Unit =
+        { _, _ -> },
     onRetryVault: () -> Unit = {},
     onResetVault: () -> Unit = {},
-    vaultDiagnostics: String? = null
+    vaultDiagnostics: String? = null,
+    localRecovery: LocalRecoveryState = LocalRecoveryState.Idle,
+    onStartLocalRecovery: (SavedPoolId) -> Unit = {},
+    onConnectRecoveredGateway: (SavedPoolId, DiscoveredGateway, String, Boolean) -> Unit =
+        { _, _, _, _ -> },
+    onDismissLocalRecovery: () -> Unit = {}
 ) {
     val showMainShell = connection.isLiveConnected ||
         connection is ConnectionStatus.StaleOrDegraded ||
@@ -166,7 +174,11 @@ fun PoolApp(
             onRenameSavedPool = onRenameSavedPool,
             onDeleteSavedPool = onDeleteSavedPool,
             onRetryVault = onRetryVault,
-            onResetVault = onResetVault
+            onResetVault = onResetVault,
+            localRecovery = localRecovery,
+            onStartLocalRecovery = onStartLocalRecovery,
+            onConnectRecoveredGateway = onConnectRecoveredGateway,
+            onDismissLocalRecovery = onDismissLocalRecovery
         )
         return
     }
@@ -341,6 +353,7 @@ fun PoolApp(
                             onDeleteSavedPool = onDeleteSavedPool,
                             onSaveCurrentPool = onSaveCurrentPool,
                             onMarkPreferred = onMarkPreferredSavedPool,
+                            onForgetRememberedPassword = onForgetRememberedPassword,
                             onResetVault = onResetVault,
                             vaultDiagnostics = vaultDiagnostics
                         )

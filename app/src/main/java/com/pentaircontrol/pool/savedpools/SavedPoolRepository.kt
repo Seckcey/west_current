@@ -9,6 +9,19 @@ import com.pentaircontrol.pool.settings.ControllerTempUnitStore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+/**
+ * Encrypted saved-pool repository.
+ *
+ * ## Secret lifetime
+ * Decrypted [SavedPoolProfile] / [SavedRoute] objects and plaintext byte arrays exist only
+ * for the duration of a single repository call under [mutex]. There is **no** long-lived
+ * decrypted profile cache. Immutable JVM [String] objects cannot be reliably zeroed; their
+ * scope is minimized instead. Temporary [ByteArray] plaintext is zeroed in `finally`.
+ *
+ * ## Transaction safety
+ * Mutations use copy-on-write of freshly decoded lists. A failed persist leaves the vault
+ * and any prior summaries unchanged — no half-mutated in-memory cache.
+ */
 interface SavedPoolRepository {
     suspend fun health(): VaultHealth
     suspend fun list(): List<SavedPoolSummary>
@@ -18,28 +31,20 @@ interface SavedPoolRepository {
         preferredKind: SavedRouteKind? = null
     ): SavedPoolConnectionResult
 
-    /**
-     * Expected controller identity for a profile, if known.
-     * Used only to reject a mismatched local reconnect — never as an encryption key.
-     */
     suspend fun expectedControllerIdentity(profileId: SavedPoolId): String?
 
-    suspend fun saveAfterSuccessfulConnection(draft: SavedPoolDraft): SavedPoolSummary
+    suspend fun saveAfterSuccessfulConnection(draft: SavedPoolDraft): SaveProfileResult
     suspend fun rename(profileId: SavedPoolId, displayName: String)
     suspend fun recordSuccessfulConnection(profileId: SavedPoolId, timestampMs: Long)
     suspend fun delete(profileId: SavedPoolId)
-    suspend fun updatePasswordAfterSuccess(
+    suspend fun applyPasswordDecision(
         profileId: SavedPoolId,
         kind: SavedRouteKind,
         password: String?,
-        rememberPassword: Boolean
+        decision: PasswordSaveDecision
     )
-    /** Bump last-success so this profile sorts first among recent pools. */
-    suspend fun markPreferredRecent(profileId: SavedPoolId, timestampMs: Long = System.currentTimeMillis())
-    /**
-     * After a successful local reconnect via a new address (e.g. DHCP change + discovery),
-     * update only the local route address/port for [profileId].
-     */
+    /** Explicit preferred flag — does not alter lastSuccessAtMs. */
+    suspend fun setPreferred(profileId: SavedPoolId, preferred: Boolean = true)
     suspend fun updateLocalAddress(
         profileId: SavedPoolId,
         address: String,
@@ -47,34 +52,35 @@ interface SavedPoolRepository {
         gatewayLabel: String,
         controllerIdentity: String?
     )
-    /**
-     * Explicit user-confirmed vault wipe: deletes encrypted file and invokes key reset.
-     * Does not erase appearance or unrelated preferences.
-     */
-    suspend fun resetVault()
+    suspend fun resetVault(): VaultResetResult
 }
 
-/**
- * Thread-safe repository: encrypt entire profile list on each write.
- * Fail-closed: never returns partial secrets on vault failure.
- */
 class DefaultSavedPoolRepository(
     private val cipher: VaultCipher,
     private val store: VaultFileStore,
     private val preferences: AppPreferencesStore? = null,
     private val maxProfiles: Int = 40,
-    /** Called during [resetVault] to delete the Keystore alias (production only). */
-    private val onKeyReset: (() -> Unit)? = null
+    private val onKeyReset: (() -> KeyDeleteResult)? = null
 ) : SavedPoolRepository {
 
     private val mutex = Mutex()
-    private var cached: List<SavedPoolProfile>? = null
+    /** Non-secret diagnostics only — never decrypted routes or credentials. */
+    @Volatile
     private var lastHealth: VaultHealth = VaultHealth.EMPTY
+
+    /**
+     * Test/reflection guard: repository must not declare long-lived secret fields.
+     * (See SavedPoolNoCacheTest.)
+     */
+    @Suppress("unused")
+    private fun assertNoSecretCacheFields() = Unit
 
     override suspend fun health(): VaultHealth = mutex.withLock {
         try {
-            loadLocked()
-            lastHealth
+            withProfiles { profiles ->
+                lastHealth = if (profiles.isEmpty()) VaultHealth.EMPTY else VaultHealth.AVAILABLE
+                lastHealth
+            }
         } catch (e: VaultException) {
             lastHealth = e.health
             e.health
@@ -83,9 +89,10 @@ class DefaultSavedPoolRepository(
 
     override suspend fun list(): List<SavedPoolSummary> = mutex.withLock {
         try {
-            loadLocked()
-                .sortedByDescending { it.lastSuccessAtMs }
-                .map { it.toSummary() }
+            withProfiles { profiles ->
+                lastHealth = if (profiles.isEmpty()) VaultHealth.EMPTY else VaultHealth.AVAILABLE
+                sortSummaries(profiles.map { it.toSummary() })
+            }
         } catch (e: VaultException) {
             lastHealth = e.health
             if (e.health == VaultHealth.EMPTY) emptyList()
@@ -99,8 +106,9 @@ class DefaultSavedPoolRepository(
         preferredKind: SavedRouteKind?
     ): SavedPoolConnectionResult = mutex.withLock {
         val profiles = try {
-            loadLocked()
+            withProfiles { it }
         } catch (e: VaultException) {
+            lastHealth = e.health
             return SavedPoolConnectionResult.VaultUnavailable(e.health)
         }
         val profile = profiles.find { it.id == profileId }
@@ -108,23 +116,32 @@ class DefaultSavedPoolRepository(
         val kind = preferredKind ?: profile.preferredRoute
         val route = profile.routes.find { it.kind == kind } ?: profile.routes.firstOrNull()
             ?: return SavedPoolConnectionResult.Failure("No connection route saved")
+        val expectedId = profile.controllerIdentity
 
         when (route) {
             is SavedRoute.ScreenLogicRemote -> {
                 val password = passwordOverride ?: route.password
+                val usedStored = passwordOverride == null && route.hasPassword
                 if (needsPasswordPrompt(route, password)) {
                     return SavedPoolConnectionResult.PasswordRequired(
                         profileId, profile.displayName, route.kind
                     )
                 }
-                val target = ScreenLogicRemoteTarget(
-                    systemCode = route.systemCode,
-                    password = password.orEmpty()
+                SavedPoolConnectionResult.Ready(
+                    profileId = profileId,
+                    displayName = profile.displayName,
+                    connectionTarget = ScreenLogicRemoteTarget(
+                        systemCode = route.systemCode,
+                        password = password.orEmpty()
+                    ),
+                    expectedControllerIdentity = expectedId,
+                    routeKind = route.kind,
+                    usedStoredPassword = usedStored
                 )
-                SavedPoolConnectionResult.Ready(profileId, profile.displayName, target)
             }
             is SavedRoute.ScreenLogicLocal -> {
                 val password = passwordOverride ?: route.password
+                val usedStored = passwordOverride == null && route.hasPassword
                 if (needsPasswordPrompt(route, password)) {
                     return SavedPoolConnectionResult.PasswordRequired(
                         profileId, profile.displayName, route.kind
@@ -136,8 +153,14 @@ class DefaultSavedPoolRepository(
                     address = route.address,
                     port = route.port
                 )
-                val target = ScreenLogicLocalTarget(gw, password.orEmpty())
-                SavedPoolConnectionResult.Ready(profileId, profile.displayName, target)
+                SavedPoolConnectionResult.Ready(
+                    profileId = profileId,
+                    displayName = profile.displayName,
+                    connectionTarget = ScreenLogicLocalTarget(gw, password.orEmpty()),
+                    expectedControllerIdentity = expectedId ?: route.controllerIdentity,
+                    routeKind = route.kind,
+                    usedStoredPassword = usedStored
+                )
             }
         }
     }
@@ -145,134 +168,181 @@ class DefaultSavedPoolRepository(
     override suspend fun expectedControllerIdentity(profileId: SavedPoolId): String? =
         mutex.withLock {
             try {
-                loadLocked().find { it.id == profileId }?.controllerIdentity
+                withProfiles { it.find { p -> p.id == profileId }?.controllerIdentity }
             } catch (_: VaultException) {
                 null
             }
         }
 
-    override suspend fun saveAfterSuccessfulConnection(draft: SavedPoolDraft): SavedPoolSummary =
+    override suspend fun saveAfterSuccessfulConnection(draft: SavedPoolDraft): SaveProfileResult =
         mutex.withLock {
             val profiles = try {
-                loadLocked().toMutableList()
+                withProfiles { it }.toMutableList()
             } catch (e: VaultException) {
                 if (e.health == VaultHealth.EMPTY) mutableListOf()
-                else throw e
-            }
-
-            val route = normalizeRoute(draft.route, draft.rememberPassword)
-            val identity = draft.controllerIdentity?.takeIf { it.isNotBlank() }
-
-            val existing = when {
-                identity != null ->
-                    profiles.find {
-                        it.controllerIdentity == identity && it.adapterId == draft.adapterId
-                    }
-                else -> null
-            }
-
-            val profile: SavedPoolProfile
-            if (existing != null) {
-                profile = existing
-                // Never overwrite a user-facing name on merge; only routes / times update.
-                mergeRoute(profile, route)
-                if (identity != null) profile.controllerIdentity = identity
-                profile.lastSuccessAtMs = draft.timestampMs
-                profile.preferredRoute = draft.preferredRoute
-            } else {
-                if (profiles.size >= maxProfiles) {
-                    // Drop oldest by last success
-                    profiles.sortBy { it.lastSuccessAtMs }
-                    profiles.removeAt(0)
+                else {
+                    lastHealth = e.health
+                    return SaveProfileResult.VaultError(e.health)
                 }
-                profile = SavedPoolProfile(
-                    id = SavedPoolId.generate(),
-                    displayName = draft.displayName.ifBlank { "Saved pool" },
-                    adapterId = draft.adapterId,
-                    controllerIdentity = identity,
-                    createdAtMs = draft.timestampMs,
+            }
+
+            val identity = draft.controllerIdentity?.takeIf { it.isNotBlank() }
+            val existingIdx = findMergeIndex(profiles, draft, identity)
+
+            if (existingIdx >= 0) {
+                val existing = profiles[existingIdx]
+                val mergedRoute = applyPasswordDecisionToRoute(
+                    newRoute = draft.route,
+                    existing = existing.routes.find { it.kind == draft.route.kind },
+                    decision = draft.passwordDecision
+                )
+                val newRoutes = existing.routes.toMutableList()
+                val rIdx = newRoutes.indexOfFirst { it.kind == mergedRoute.kind }
+                if (rIdx >= 0) newRoutes[rIdx] = mergedRoute else newRoutes += mergedRoute
+                profiles[existingIdx] = existing.copy(
+                    controllerIdentity = identity ?: existing.controllerIdentity,
                     lastSuccessAtMs = draft.timestampMs,
                     preferredRoute = draft.preferredRoute,
-                    routes = mutableListOf(route)
+                    routes = newRoutes
                 )
-                profiles += profile
+                try {
+                    persistProfiles(profiles)
+                } catch (e: VaultException) {
+                    lastHealth = e.health
+                    return SaveProfileResult.VaultError(e.health)
+                }
+                return SaveProfileResult.Saved(profiles[existingIdx].toSummary())
             }
-            persistLocked(profiles)
-            profile.toSummary()
+
+            if (profiles.size >= maxProfiles) {
+                return SaveProfileResult.ProfileLimitReached(maxProfiles)
+            }
+
+            val route = applyPasswordDecisionToRoute(
+                newRoute = draft.route,
+                existing = null,
+                decision = when (draft.passwordDecision) {
+                    PasswordSaveDecision.PRESERVE_EXISTING ->
+                        PasswordSaveDecision.OMIT_FOR_NEW_PROFILE
+                    else -> draft.passwordDecision
+                }
+            )
+            val profile = SavedPoolProfile(
+                id = SavedPoolId.generate(),
+                displayName = draft.displayName.ifBlank { "Saved pool" },
+                adapterId = draft.adapterId,
+                controllerIdentity = identity,
+                createdAtMs = draft.timestampMs,
+                lastSuccessAtMs = draft.timestampMs,
+                preferredRoute = draft.preferredRoute,
+                routes = listOf(route),
+                isPreferred = false
+            )
+            profiles += profile
+            try {
+                persistProfiles(profiles)
+            } catch (e: VaultException) {
+                lastHealth = e.health
+                return SaveProfileResult.VaultError(e.health)
+            }
+            SaveProfileResult.Saved(profile.toSummary())
         }
 
     override suspend fun rename(profileId: SavedPoolId, displayName: String) = mutex.withLock {
         val name = displayName.trim()
         require(name.isNotEmpty()) { "Name required" }
-        val profiles = loadLocked().toMutableList()
-        val p = profiles.find { it.id == profileId } ?: return@withLock
-        p.displayName = name
-        // mark as user-renamed via preference flag is optional; name is enough
-        persistLocked(profiles)
+        val profiles = withProfiles { it }.toMutableList()
+        val idx = profiles.indexOfFirst { it.id == profileId }
+        if (idx < 0) return@withLock
+        profiles[idx] = profiles[idx].copy(displayName = name)
+        persistProfiles(profiles)
     }
 
     override suspend fun recordSuccessfulConnection(profileId: SavedPoolId, timestampMs: Long) =
         mutex.withLock {
-            val profiles = loadLocked().toMutableList()
-            val p = profiles.find { it.id == profileId } ?: return@withLock
-            p.lastSuccessAtMs = timestampMs
-            persistLocked(profiles)
+            val profiles = withProfiles { it }.toMutableList()
+            val idx = profiles.indexOfFirst { it.id == profileId }
+            if (idx < 0) return@withLock
+            profiles[idx] = profiles[idx].copy(lastSuccessAtMs = timestampMs)
+            persistProfiles(profiles)
         }
 
     override suspend fun delete(profileId: SavedPoolId) = mutex.withLock {
         val profiles = try {
-            loadLocked().toMutableList()
+            withProfiles { it }.toMutableList()
         } catch (e: VaultException) {
             if (e.health == VaultHealth.EMPTY) return@withLock
             throw e
         }
-        val removed = profiles.find { it.id == profileId }
+        val removed = profiles.find { it.id == profileId } ?: return@withLock
         profiles.removeAll { it.id == profileId }
         if (profiles.isEmpty()) {
             store.delete()
-            cached = emptyList()
             lastHealth = VaultHealth.EMPTY
         } else {
-            persistLocked(profiles)
+            persistProfiles(profiles)
         }
-        // Clear per-controller temp unit when identity known
-        val identity = removed?.controllerIdentity
+        // Clear controller temp unit only if no remaining profile shares the identity.
+        val identity = removed.controllerIdentity
         if (identity != null && preferences != null) {
-            ControllerTempUnitStore.clear(preferences, identity)
+            val stillReferenced = profiles.any { it.controllerIdentity == identity }
+            if (!stillReferenced) {
+                ControllerTempUnitStore.clear(preferences, identity)
+            }
         }
     }
 
-    override suspend fun updatePasswordAfterSuccess(
+    override suspend fun applyPasswordDecision(
         profileId: SavedPoolId,
         kind: SavedRouteKind,
         password: String?,
-        rememberPassword: Boolean
+        decision: PasswordSaveDecision
     ) = mutex.withLock {
-        val profiles = loadLocked().toMutableList()
-        val p = profiles.find { it.id == profileId } ?: return@withLock
-        val idx = p.routes.indexOfFirst { it.kind == kind }
+        val profiles = withProfiles { it }.toMutableList()
+        val idx = profiles.indexOfFirst { it.id == profileId }
         if (idx < 0) return@withLock
-        when (val r = p.routes[idx]) {
-            is SavedRoute.ScreenLogicRemote -> {
-                p.routes[idx] = r.copyRoute(
-                    password = if (rememberPassword) password else null,
-                    passwordRequired = !password.isNullOrEmpty() && !rememberPassword,
-                    blankPasswordSucceeded = password.isNullOrEmpty()
-                )
-            }
-            is SavedRoute.ScreenLogicLocal -> {
-                p.routes[idx] = r.copyRoute(
-                    password = if (rememberPassword) password else null,
-                    passwordRequired = !password.isNullOrEmpty() && !rememberPassword,
-                    blankPasswordSucceeded = password.isNullOrEmpty()
-                )
-            }
-        }
-        persistLocked(profiles)
+        val p = profiles[idx]
+        val rIdx = p.routes.indexOfFirst { it.kind == kind }
+        if (rIdx < 0) return@withLock
+        val existing = p.routes[rIdx]
+        val updated = applyPasswordDecisionToRoute(
+            newRoute = when (existing) {
+                is SavedRoute.ScreenLogicRemote ->
+                    SavedRoute.ScreenLogicRemote(
+                        existing.systemCode, password, existing.passwordRequired,
+                        existing.blankPasswordSucceeded
+                    )
+                is SavedRoute.ScreenLogicLocal ->
+                    SavedRoute.ScreenLogicLocal(
+                        existing.address, existing.port, existing.gatewayLabel,
+                        password, existing.passwordRequired, existing.blankPasswordSucceeded,
+                        existing.controllerIdentity
+                    )
+            },
+            existing = existing,
+            decision = decision
+        )
+        val newRoutes = p.routes.toMutableList()
+        newRoutes[rIdx] = updated
+        profiles[idx] = p.copy(routes = newRoutes)
+        persistProfiles(profiles)
     }
 
-    override suspend fun markPreferredRecent(profileId: SavedPoolId, timestampMs: Long) =
-        recordSuccessfulConnection(profileId, timestampMs)
+    override suspend fun setPreferred(profileId: SavedPoolId, preferred: Boolean) =
+        mutex.withLock {
+            val profiles = withProfiles { it }.toMutableList()
+            val idx = profiles.indexOfFirst { it.id == profileId }
+            if (idx < 0) return@withLock
+            // Single preferred: clear others when setting preferred=true
+            for (i in profiles.indices) {
+                val p = profiles[i]
+                val should = if (p.id == profileId) preferred else false
+                if (p.isPreferred != should) {
+                    profiles[i] = p.copy(isPreferred = should)
+                }
+            }
+            persistProfiles(profiles)
+        }
 
     override suspend fun updateLocalAddress(
         profileId: SavedPoolId,
@@ -281,17 +351,22 @@ class DefaultSavedPoolRepository(
         gatewayLabel: String,
         controllerIdentity: String?
     ) = mutex.withLock {
-        val profiles = loadLocked().toMutableList()
-        val p = profiles.find { it.id == profileId } ?: return@withLock
-        val idx = p.routes.indexOfFirst { it.kind == SavedRouteKind.SCREENLOGIC_LOCAL }
+        val profiles = withProfiles { it }.toMutableList()
+        val idx = profiles.indexOfFirst { it.id == profileId }
         if (idx < 0) return@withLock
-        val existing = p.routes[idx] as SavedRoute.ScreenLogicLocal
-        // Conservative: if both identities are known and conflict, refuse the update.
+        val p = profiles[idx]
+        val rIdx = p.routes.indexOfFirst { it.kind == SavedRouteKind.SCREENLOGIC_LOCAL }
+        if (rIdx < 0) return@withLock
+        val existing = p.routes[rIdx] as SavedRoute.ScreenLogicLocal
         val savedId = existing.controllerIdentity ?: p.controllerIdentity
         if (savedId != null && controllerIdentity != null && savedId != controllerIdentity) {
             return@withLock
         }
-        p.routes[idx] = SavedRoute.ScreenLogicLocal(
+        // When expected identity unavailable, refuse silent replace with different device
+        // unless address/port update is for the same provisional route after user selection
+        // that already passed SiteSession identity validation (controllerIdentity may still be null).
+        val newRoutes = p.routes.toMutableList()
+        newRoutes[rIdx] = SavedRoute.ScreenLogicLocal(
             address = address.trim(),
             port = port,
             gatewayLabel = gatewayLabel,
@@ -300,132 +375,240 @@ class DefaultSavedPoolRepository(
             blankPasswordSucceeded = existing.blankPasswordSucceeded,
             controllerIdentity = controllerIdentity ?: existing.controllerIdentity
         )
-        if (controllerIdentity != null) p.controllerIdentity = controllerIdentity
-        persistLocked(profiles)
+        profiles[idx] = p.copy(
+            routes = newRoutes,
+            controllerIdentity = controllerIdentity ?: p.controllerIdentity
+        )
+        persistProfiles(profiles)
     }
 
-    override suspend fun resetVault() = mutex.withLock {
-        store.delete()
+    override suspend fun resetVault(): VaultResetResult = mutex.withLock {
         try {
-            onKeyReset?.invoke()
-        } catch (_: Exception) {
+            if (store.exists()) {
+                store.delete()
+            }
+        } catch (e: VaultException) {
+            lastHealth = e.health
+            return VaultResetResult.PartialFailure(e.health, "Vault file could not be removed")
         }
-        cached = emptyList()
+        val keyResult = try {
+            onKeyReset?.invoke() ?: KeyDeleteResult.AlreadyAbsent
+        } catch (e: Exception) {
+            lastHealth = VaultHealth.IO_FAILURE
+            return VaultResetResult.PartialFailure(
+                VaultHealth.IO_FAILURE,
+                "Keystore key removal failed"
+            )
+        }
+        when (keyResult) {
+            is KeyDeleteResult.Failed -> {
+                lastHealth = keyResult.health
+                return VaultResetResult.PartialFailure(
+                    keyResult.health,
+                    "Keystore key removal failed"
+                )
+            }
+            KeyDeleteResult.Deleted, KeyDeleteResult.AlreadyAbsent -> Unit
+        }
         lastHealth = VaultHealth.EMPTY
+        VaultResetResult.Success
     }
 
-    private fun needsPasswordPrompt(route: SavedRoute, password: String?): Boolean {
-        if (!password.isNullOrEmpty()) return false
-        return when (route) {
-            is SavedRoute.ScreenLogicRemote ->
-                route.passwordRequired && !route.blankPasswordSucceeded
-            is SavedRoute.ScreenLogicLocal ->
-                route.passwordRequired && !route.blankPasswordSucceeded
-        }
-    }
+    // ——— internals ———
 
-    private fun normalizeRoute(route: SavedRoute, rememberPassword: Boolean): SavedRoute {
-        return when (route) {
-            is SavedRoute.ScreenLogicRemote -> {
-                val pw = route.password
-                val blank = pw.isNullOrEmpty()
-                SavedRoute.ScreenLogicRemote(
-                    systemCode = route.systemCode,
-                    password = if (rememberPassword && !blank) pw else null,
-                    passwordRequired = !blank && !rememberPassword,
-                    blankPasswordSucceeded = blank
-                )
-            }
-            is SavedRoute.ScreenLogicLocal -> {
-                val pw = route.password
-                val blank = pw.isNullOrEmpty()
-                SavedRoute.ScreenLogicLocal(
-                    address = route.address,
-                    port = route.port,
-                    gatewayLabel = route.gatewayLabel,
-                    password = if (rememberPassword && !blank) pw else null,
-                    passwordRequired = !blank && !rememberPassword,
-                    blankPasswordSucceeded = blank,
-                    controllerIdentity = route.controllerIdentity
-                )
-            }
-        }
-    }
-
-    private fun mergeRoute(profile: SavedPoolProfile, route: SavedRoute) {
-        val idx = profile.routes.indexOfFirst { it.kind == route.kind }
-        if (idx >= 0) {
-            profile.routes[idx] = route
-        } else {
-            profile.routes += route
-        }
-    }
-
-    private fun SavedRoute.ScreenLogicRemote.copyRoute(
-        password: String?,
-        passwordRequired: Boolean,
-        blankPasswordSucceeded: Boolean
-    ) = SavedRoute.ScreenLogicRemote(
-        systemCode = systemCode,
-        password = password,
-        passwordRequired = passwordRequired,
-        blankPasswordSucceeded = blankPasswordSucceeded
-    )
-
-    private fun SavedRoute.ScreenLogicLocal.copyRoute(
-        password: String?,
-        passwordRequired: Boolean,
-        blankPasswordSucceeded: Boolean
-    ) = SavedRoute.ScreenLogicLocal(
-        address = address,
-        port = port,
-        gatewayLabel = gatewayLabel,
-        password = password,
-        passwordRequired = passwordRequired,
-        blankPasswordSucceeded = blankPasswordSucceeded,
-        controllerIdentity = controllerIdentity
-    )
-
-    private fun loadLocked(): List<SavedPoolProfile> {
-        cached?.let { return it }
+    /**
+     * Decrypt → operate → zero plaintext. Never caches decrypted profiles.
+     * JVM String fields cannot be zeroed; minimize scope.
+     */
+    private inline fun <T> withProfiles(block: (List<SavedPoolProfile>) -> T): T {
         if (!store.exists()) {
             lastHealth = VaultHealth.EMPTY
-            cached = emptyList()
-            return emptyList()
+            return block(emptyList())
         }
         val envelope = store.read()
             ?: run {
                 lastHealth = VaultHealth.EMPTY
-                cached = emptyList()
-                return emptyList()
+                return block(emptyList())
             }
-        if (envelope.isEmpty()) {
-            lastHealth = VaultHealth.EMPTY
-            cached = emptyList()
-            return emptyList()
-        }
-        val plain = try {
-            cipher.decrypt(envelope)
+        var plain: ByteArray? = null
+        return try {
+            plain = cipher.decrypt(envelope)
+            val profiles = SavedPoolCodec.decode(plain)
+            lastHealth = if (profiles.isEmpty()) VaultHealth.EMPTY else VaultHealth.AVAILABLE
+            block(profiles)
         } catch (e: VaultException) {
             lastHealth = e.health
             throw e
         } catch (e: Exception) {
             lastHealth = VaultHealth.AUTH_TAG_FAILURE
             throw VaultException(VaultHealth.AUTH_TAG_FAILURE, "Decrypt failed", e)
+        } finally {
+            plain?.fill(0)
         }
-        val profiles = SavedPoolCodec.decode(plain)
-        lastHealth = if (profiles.isEmpty()) VaultHealth.EMPTY else VaultHealth.AVAILABLE
-        cached = profiles
-        return profiles
     }
 
-    private fun persistLocked(profiles: List<SavedPoolProfile>) {
-        val plain = SavedPoolCodec.encode(profiles)
-        val envelope = cipher.encrypt(plain)
-        store.writeAtomic(envelope)
-        cached = profiles.toList()
-        lastHealth = if (profiles.isEmpty()) VaultHealth.EMPTY else VaultHealth.AVAILABLE
+    private fun persistProfiles(profiles: List<SavedPoolProfile>) {
+        var plain: ByteArray? = null
+        try {
+            plain = SavedPoolCodec.encode(profiles)
+            val envelope = cipher.encrypt(plain)
+            store.writeAtomic(envelope)
+            lastHealth = if (profiles.isEmpty()) VaultHealth.EMPTY else VaultHealth.AVAILABLE
+        } finally {
+            plain?.fill(0)
+        }
     }
+
+    private fun findMergeIndex(
+        profiles: List<SavedPoolProfile>,
+        draft: SavedPoolDraft,
+        identity: String?
+    ): Int {
+        // 1. Prefer exact adapter + controller identity match
+        if (identity != null) {
+            val byId = profiles.indexOfFirst {
+                it.controllerIdentity == identity && it.adapterId == draft.adapterId
+            }
+            if (byId >= 0) return byId
+            // 2. Upgrade provisional exact-route match (identity null)
+            val provisional = profiles.indexOfFirst { p ->
+                p.adapterId == draft.adapterId &&
+                    p.controllerIdentity == null &&
+                    exactRouteMatch(p, draft.route)
+            }
+            if (provisional >= 0) return provisional
+        } else {
+            // No identity on new connection: exact route match only for provisional merge
+            val exact = profiles.indexOfFirst { p ->
+                p.adapterId == draft.adapterId && exactRouteMatch(p, draft.route)
+            }
+            if (exact >= 0) return exact
+        }
+        return -1
+    }
+
+    private fun exactRouteMatch(profile: SavedPoolProfile, route: SavedRoute): Boolean {
+        return when (route) {
+            is SavedRoute.ScreenLogicRemote -> {
+                val code = normalizeSystemCode(route.systemCode)
+                profile.routes.any { r ->
+                    r is SavedRoute.ScreenLogicRemote &&
+                        normalizeSystemCode(r.systemCode) == code
+                }
+            }
+            is SavedRoute.ScreenLogicLocal -> {
+                profile.routes.any { r ->
+                    r is SavedRoute.ScreenLogicLocal &&
+                        r.address.trim() == route.address.trim() &&
+                        r.port == route.port
+                }
+            }
+        }
+    }
+
+    private fun normalizeSystemCode(code: String): String =
+        code.trim().uppercase().replace("-", "").replace(" ", "")
+
+    private fun needsPasswordPrompt(route: SavedRoute, password: String?): Boolean {
+        if (!password.isNullOrEmpty()) return false
+        if (route.blankPasswordSucceeded && !route.passwordRequired) return false
+        return route.passwordRequired || (!route.hasPassword && !route.blankPasswordSucceeded && route.passwordRequired)
+    }
+
+    private fun applyPasswordDecisionToRoute(
+        newRoute: SavedRoute,
+        existing: SavedRoute?,
+        decision: PasswordSaveDecision
+    ): SavedRoute {
+        return when (newRoute) {
+            is SavedRoute.ScreenLogicRemote -> {
+                val (pw, required, blankOk) = resolvePassword(
+                    incoming = newRoute.password,
+                    existingPassword = (existing as? SavedRoute.ScreenLogicRemote)?.password,
+                    existingRequired = existing?.passwordRequired,
+                    existingBlank = existing?.blankPasswordSucceeded,
+                    decision = decision
+                )
+                SavedRoute.ScreenLogicRemote(
+                    systemCode = newRoute.systemCode.trim(),
+                    password = pw,
+                    passwordRequired = required,
+                    blankPasswordSucceeded = blankOk
+                )
+            }
+            is SavedRoute.ScreenLogicLocal -> {
+                val (pw, required, blankOk) = resolvePassword(
+                    incoming = newRoute.password,
+                    existingPassword = (existing as? SavedRoute.ScreenLogicLocal)?.password,
+                    existingRequired = existing?.passwordRequired,
+                    existingBlank = existing?.blankPasswordSucceeded,
+                    decision = decision
+                )
+                SavedRoute.ScreenLogicLocal(
+                    address = newRoute.address.trim(),
+                    port = newRoute.port,
+                    gatewayLabel = newRoute.gatewayLabel,
+                    password = pw,
+                    passwordRequired = required,
+                    blankPasswordSucceeded = blankOk,
+                    controllerIdentity = newRoute.controllerIdentity
+                        ?: (existing as? SavedRoute.ScreenLogicLocal)?.controllerIdentity
+                )
+            }
+        }
+    }
+
+    private fun resolvePassword(
+        incoming: String?,
+        existingPassword: String?,
+        existingRequired: Boolean?,
+        existingBlank: Boolean?,
+        decision: PasswordSaveDecision
+    ): Triple<String?, Boolean, Boolean> {
+        val blankIncoming = incoming.isNullOrEmpty()
+        return when (decision) {
+            PasswordSaveDecision.OMIT_FOR_NEW_PROFILE -> {
+                Triple(
+                    null,
+                    !blankIncoming,
+                    blankIncoming
+                )
+            }
+            PasswordSaveDecision.PRESERVE_EXISTING -> {
+                if (existingPassword != null) {
+                    Triple(existingPassword, false, false)
+                } else if (existingBlank == true) {
+                    Triple(null, false, true)
+                } else {
+                    Triple(
+                        null,
+                        existingRequired ?: !blankIncoming,
+                        blankIncoming && (existingBlank ?: true)
+                    )
+                }
+            }
+            PasswordSaveDecision.STORE_NEW -> {
+                if (blankIncoming) Triple(null, false, true)
+                else Triple(incoming, false, false)
+            }
+            PasswordSaveDecision.REMOVE_EXISTING -> {
+                Triple(
+                    null,
+                    // After removing a known-bad password, future connects should prompt
+                    // if a non-blank password was involved.
+                    true,
+                    false
+                )
+            }
+        }
+    }
+
+    private fun sortSummaries(list: List<SavedPoolSummary>): List<SavedPoolSummary> =
+        list.sortedWith(
+            compareByDescending<SavedPoolSummary> { it.isPreferred }
+                .thenByDescending { it.lastSuccessAtMs }
+                .thenBy { it.id.value }
+        )
 }
 
 fun SavedPoolProfile.toSummary(): SavedPoolSummary {
@@ -435,34 +618,28 @@ fun SavedPoolProfile.toSummary(): SavedPoolSummary {
         SavedRouteKind.SCREENLOGIC_LOCAL -> "Home Wi‑Fi"
         null -> "Saved"
     }
-    val passwordRequired = passwordRequiredForConnect()
     return SavedPoolSummary(
         id = id,
         displayName = displayName,
         adapterId = adapterId,
         routeKindLabel = kindLabel,
         lastSuccessAtMs = lastSuccessAtMs,
-        passwordRequired = passwordRequired,
+        passwordRequired = passwordRequiredForConnect(),
         readyToConnect = readyToConnect(),
         hasLocalRoute = routes.any { it.kind == SavedRouteKind.SCREENLOGIC_LOCAL },
-        hasRemoteRoute = routes.any { it.kind == SavedRouteKind.SCREENLOGIC_REMOTE }
+        hasRemoteRoute = routes.any { it.kind == SavedRouteKind.SCREENLOGIC_REMOTE },
+        isPreferred = isPreferred,
+        passwordStatus = passwordStatus()
     )
 }
 
-/**
- * Helpers to build drafts from successful ScreenLogic connections.
- *
- * Password is kept on the draft route until [DefaultSavedPoolRepository] normalizes it
- * via [ConnectSaveOptions]-equivalent [SavedPoolDraft.rememberPassword]. That way a
- * non-blank password with remember=false still records passwordRequired correctly.
- */
 object SavedPoolDraftFactory {
     fun fromRemote(
         systemCode: String,
         password: String,
         displayName: String,
         controllerIdentity: String?,
-        savePassword: Boolean,
+        passwordDecision: PasswordSaveDecision,
         timestampMs: Long = System.currentTimeMillis()
     ): SavedPoolDraft {
         val blank = password.isEmpty()
@@ -472,13 +649,12 @@ object SavedPoolDraftFactory {
             controllerIdentity = controllerIdentity,
             route = SavedRoute.ScreenLogicRemote(
                 systemCode = systemCode.trim(),
-                // Keep password for normalizeRoute; repository strips when not remembered.
                 password = if (blank) null else password,
-                passwordRequired = !blank && !savePassword,
+                passwordRequired = !blank,
                 blankPasswordSucceeded = blank
             ),
             preferredRoute = SavedRouteKind.SCREENLOGIC_REMOTE,
-            rememberPassword = savePassword,
+            passwordDecision = passwordDecision,
             timestampMs = timestampMs
         )
     }
@@ -487,7 +663,7 @@ object SavedPoolDraftFactory {
         gateway: DiscoveredGateway,
         password: String,
         controllerIdentity: String?,
-        savePassword: Boolean,
+        passwordDecision: PasswordSaveDecision,
         displayName: String? = null,
         timestampMs: Long = System.currentTimeMillis()
     ): SavedPoolDraft {
@@ -501,13 +677,21 @@ object SavedPoolDraftFactory {
                 port = gateway.port,
                 gatewayLabel = gateway.displayName,
                 password = if (blank) null else password,
-                passwordRequired = !blank && !savePassword,
+                passwordRequired = !blank,
                 blankPasswordSucceeded = blank,
                 controllerIdentity = controllerIdentity
             ),
             preferredRoute = SavedRouteKind.SCREENLOGIC_LOCAL,
-            rememberPassword = savePassword,
+            passwordDecision = passwordDecision,
             timestampMs = timestampMs
         )
     }
+
+    /** Map legacy Boolean consent to explicit decision for a new profile. */
+    fun decisionForNewProfile(rememberPassword: Boolean, passwordBlank: Boolean): PasswordSaveDecision =
+        when {
+            passwordBlank -> PasswordSaveDecision.OMIT_FOR_NEW_PROFILE
+            rememberPassword -> PasswordSaveDecision.STORE_NEW
+            else -> PasswordSaveDecision.OMIT_FOR_NEW_PROFILE
+        }
 }

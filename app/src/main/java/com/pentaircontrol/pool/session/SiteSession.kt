@@ -212,11 +212,19 @@ class SiteSession(
         }
     }
 
-    suspend fun connectLocal(gateway: DiscoveredGateway, password: String = "") {
-        connect(ScreenLogicLocalTarget(gateway, password), screenLogicFactory)
-    }
+    suspend fun connectLocal(
+        gateway: DiscoveredGateway,
+        password: String = "",
+        expectedControllerIdentity: String? = null
+    ): ConnectionAttemptResult =
+        connect(ScreenLogicLocalTarget(gateway, password), screenLogicFactory, expectedControllerIdentity)
 
-    suspend fun connectManual(ip: String, port: Int, password: String = "") {
+    suspend fun connectManual(
+        ip: String,
+        port: Int,
+        password: String = "",
+        expectedControllerIdentity: String? = null
+    ): ConnectionAttemptResult {
         val gw = DiscoveredGateway(
             id = "$ip:$port",
             displayName = "Manual $ip",
@@ -224,42 +232,71 @@ class SiteSession(
             port = port,
             path = ConnectionPath.LOCAL_LAN
         )
-        connectLocal(gw, password)
+        return connectLocal(gw, password, expectedControllerIdentity)
     }
 
-    suspend fun connectRemote(systemCode: String, password: String = "") {
+    suspend fun connectRemote(
+        systemCode: String,
+        password: String = "",
+        expectedControllerIdentity: String? = null
+    ): ConnectionAttemptResult =
         connect(
             ScreenLogicRemoteTarget(systemCode.trim(), password),
-            screenLogicFactory
+            screenLogicFactory,
+            expectedControllerIdentity
         )
-    }
 
-    suspend fun connectSimulator(profileName: String = "Demo EasyTouch") {
+    suspend fun connectSimulator(profileName: String = "Demo EasyTouch"): ConnectionAttemptResult =
         connect(
             SimulatorConnectionTarget(profileName),
-            { simulatorFactory() }
+            { simulatorFactory() },
+            expectedControllerIdentity = null
         )
-    }
 
+    /**
+     * Overload without expected identity — preserves existing trailing-lambda and
+     * two-argument call sites (`connectWithFactory(target) { ... }` /
+     * `connectWithFactory(target, factory)`).
+     */
     suspend fun connectWithFactory(
         target: AdapterConnectionTarget,
         factory: () -> PoolSystemAdapter
-    ) {
-        connect(target, factory)
-    }
+    ): ConnectionAttemptResult =
+        connect(target, factory, expectedControllerIdentity = null)
 
-    suspend fun connectWithAdapter(target: AdapterConnectionTarget, newAdapter: PoolSystemAdapter) {
-        connect(target) { newAdapter }
-    }
+    /**
+     * Connect with optional pre-install controller-identity validation for saved pools.
+     */
+    suspend fun connectWithFactory(
+        target: AdapterConnectionTarget,
+        factory: () -> PoolSystemAdapter,
+        expectedControllerIdentity: String?
+    ): ConnectionAttemptResult =
+        connect(target, factory, expectedControllerIdentity)
 
+    suspend fun connectWithAdapter(
+        target: AdapterConnectionTarget,
+        newAdapter: PoolSystemAdapter,
+        expectedControllerIdentity: String? = null
+    ): ConnectionAttemptResult =
+        connect(target, { newAdapter }, expectedControllerIdentity)
+
+    /**
+     * Connect a candidate privately, validate optional expected controller identity,
+     * then install only if generation/target still own the session.
+     *
+     * Never publishes mismatched candidate site data or enables equipment controls
+     * for a rejected candidate.
+     */
     private suspend fun connect(
         target: AdapterConnectionTarget,
-        factory: () -> PoolSystemAdapter
-    ) {
+        factory: () -> PoolSystemAdapter,
+        expectedControllerIdentity: String?
+    ): ConnectionAttemptResult {
         if (closed.get()) {
             _connection.value = ConnectionStatus.ConnectionFailed(CLOSED_MESSAGE)
             _lastError.value = CLOSED_MESSAGE
-            return
+            return ConnectionAttemptResult.Closed()
         }
 
         // New target selection: invalidate any in-flight reconnect/retry for prior generation.
@@ -274,9 +311,7 @@ class SiteSession(
         _lastReject.value = null
         _canRetryConnection.value = false
         consecutiveRefreshFailures = 0
-        // New target: clear in-memory fallback and identity. The controller's own
-        // identity (and any saved fallback for it) is only learned after the
-        // controller reports its ID — never derived from the connection target.
+        // Clear installed-session identity only — candidate identity is private until install.
         confirmedTemperatureUnit.set(null)
         activeControllerIdentity.set(null)
         _canRememberTemperatureUnit.value = false
@@ -290,25 +325,70 @@ class SiteSession(
         try {
             instrumentation.onConnectCall()
             newAdapter.connect(target)
-            var snap = newAdapter.snapshot.value ?: newAdapter.refresh()
-            snap = reconcileEffectiveTemperatureUnit(newAdapter, snap, gen)
-            if (!tryInstallAdapter(gen, target, newAdapter, snap)) {
+            if (closed.get() || connectionGeneration.get() != gen || activeTargetRef.get() !== target) {
                 cleanup.scheduleDisconnect(newAdapter)
-                if (closed.get()) {
-                    _connection.value = ConnectionStatus.Disconnected
-                } else if (connectionGeneration.get() != gen) {
-                    // Superseded by disconnect/close/another connect — leave their state.
-                } else {
-                    _connection.value = ConnectionStatus.ConnectionFailed(
-                        "Connection was canceled."
-                    )
-                }
-                return
+                return if (closed.get()) ConnectionAttemptResult.Closed(gen)
+                else ConnectionAttemptResult.Superseded(gen)
             }
+
+            // Candidate snapshot — not yet published.
+            var snap = newAdapter.snapshot.value ?: newAdapter.refresh()
+            val candidateIdentity = readCandidateIdentity(newAdapter)
+
+            // Pre-install identity validation (local and remote when expected is known).
+            if (expectedControllerIdentity != null &&
+                candidateIdentity != null &&
+                expectedControllerIdentity != candidateIdentity
+            ) {
+                cleanup.scheduleDisconnect(newAdapter)
+                if (closed.get() || connectionGeneration.get() != gen) {
+                    return if (closed.get()) ConnectionAttemptResult.Closed(gen)
+                    else ConnectionAttemptResult.Superseded(gen)
+                }
+                _connection.value = ConnectionStatus.ConnectionFailed(
+                    "That device doesn't match the saved pool."
+                )
+                _lastError.value = "Controller identity mismatch"
+                return ConnectionAttemptResult.Rejected(
+                    generation = gen,
+                    reason = "Controller identity mismatch"
+                )
+            }
+
+            // Prepare effective unit on the candidate without mutating global identity first.
+            snap = applyCandidateTemperatureUnit(newAdapter, snap, candidateIdentity)
+
+            if (!tryInstallAdapter(gen, target, newAdapter, snap, candidateIdentity)) {
+                cleanup.scheduleDisconnect(newAdapter)
+                return when {
+                    closed.get() -> {
+                        _connection.value = ConnectionStatus.Disconnected
+                        ConnectionAttemptResult.Closed(gen)
+                    }
+                    connectionGeneration.get() != gen || activeTargetRef.get() !== target ->
+                        ConnectionAttemptResult.Superseded(gen)
+                    else -> {
+                        _connection.value = ConnectionStatus.ConnectionFailed(
+                            "Connection was canceled."
+                        )
+                        ConnectionAttemptResult.Failed(gen, "Connection was canceled.")
+                    }
+                }
+            }
+            return ConnectionAttemptResult.Installed(
+                generation = gen,
+                target = target,
+                controllerIdentity = candidateIdentity,
+                connectionStatus = _connection.value
+            )
         } catch (e: Exception) {
             cleanup.scheduleDisconnect(newAdapter)
-            if (closed.get() || connectionGeneration.get() != gen) return
+            if (closed.get()) return ConnectionAttemptResult.Closed(gen)
+            if (connectionGeneration.get() != gen || activeTargetRef.get() !== target) {
+                return ConnectionAttemptResult.Superseded(gen)
+            }
             val status = newAdapter.connection.value
+            val auth = status is ConnectionStatus.AuthenticationRequired
             _connection.value = when (status) {
                 is ConnectionStatus.AuthenticationRequired -> status
                 is ConnectionStatus.ConnectionFailed -> status
@@ -317,6 +397,11 @@ class SiteSession(
                 )
             }
             _lastError.value = e.message
+            return ConnectionAttemptResult.Failed(
+                generation = gen,
+                message = e.message ?: "Connection failed",
+                authenticationRequired = auth
+            )
         }
     }
 
@@ -724,8 +809,10 @@ class SiteSession(
                 instrumentation.onConnectCall()
                 fresh.connect(target)
                 var snap = fresh.snapshot.value ?: fresh.refresh()
-                snap = reconcileEffectiveTemperatureUnit(fresh, snap, generation)
-                if (!tryInstallAdapter(generation, target, fresh, snap)) {
+                val candidateIdentity = readCandidateIdentity(fresh)
+                    ?: activeControllerIdentity.get()
+                snap = applyCandidateTemperatureUnit(fresh, snap, candidateIdentity)
+                if (!tryInstallAdapter(generation, target, fresh, snap, candidateIdentity)) {
                     cleanup.scheduleDisconnect(fresh)
                     return false
                 }
@@ -764,46 +851,112 @@ class SiteSession(
         generation: Int,
         target: AdapterConnectionTarget,
         fresh: PoolSystemAdapter,
-        snap: SiteSnapshot
+        snap: SiteSnapshot,
+        candidateIdentity: String?
     ): Boolean {
         if (!isGenerationLive(generation, target)) return false
         return installMutex.withLock {
             if (!isGenerationLive(generation, target)) return@withLock false
+            // Install only after validation — first publication of site/connection.
             adapterRef.set(fresh)
             _site.value = snap
             consecutiveRefreshFailures = 0
             lastLivePath = target.path
             _connection.value = fresh.connection.value
             _canRetryConnection.value = false
+            // Global identity is applied only on successful install.
+            applyInstalledIdentity(candidateIdentity, fresh)
             instrumentation.onSuccessfulInstall()
             startPolling(forGeneration = generation)
             true
         }
     }
 
+    /** Read candidate identity without mutating global session state. */
+    private fun readCandidateIdentity(adapter: PoolSystemAdapter): String? =
+        (adapter as? ControllerPreferenceIdentityProvider)?.controllerPreferenceIdentity()
+
     /**
-     * Effective unit precedence:
+     * Apply temperature fallback on a candidate adapter using prefs for the candidate
+     * identity, without writing to [activeControllerIdentity] until install.
+     */
+    private fun applyCandidateTemperatureUnit(
+        adapter: PoolSystemAdapter,
+        snap: SiteSnapshot,
+        candidateIdentity: String?
+    ): SiteSnapshot {
+        when (snap.temperatureUnitSource) {
+            TemperatureUnitSource.CONTROLLER,
+            TemperatureUnitSource.ADAPTER -> return snap
+            TemperatureUnitSource.SAVED_OR_SESSION,
+            TemperatureUnitSource.UNKNOWN -> Unit
+        }
+        if (snap.temperatureUnit != TemperatureUnit.UNKNOWN &&
+            snap.temperatureUnitSource == TemperatureUnitSource.SAVED_OR_SESSION
+        ) {
+            return snap
+        }
+        val fallback = candidateIdentity?.let { ControllerTempUnitStore.load(settings, it) }
+            ?: confirmedTemperatureUnit.get()
+            ?: return snap
+        if (fallback == TemperatureUnit.UNKNOWN) return snap
+        applyFallbackToAdapter(adapter, fallback)
+        return snap.withConfirmedUnit(fallback, TemperatureUnitSource.SAVED_OR_SESSION)
+    }
+
+    /**
+     * Apply controller identity for an installed session (never for a rejected candidate).
+     * Mid-session identity changes adopt the new controller's saved fallback and drop the old.
+     */
+    private fun applyInstalledIdentity(identity: String?, adapter: PoolSystemAdapter) {
+        if (identity == null) {
+            _canRememberTemperatureUnit.value = false
+            _savedTemperatureUnit.value = null
+            return
+        }
+        val previous = activeControllerIdentity.get()
+        if (identity == previous) return
+        activeControllerIdentity.set(identity)
+        _canRememberTemperatureUnit.value = true
+        val saved = ControllerTempUnitStore.load(settings, identity)
+        _savedTemperatureUnit.value = saved
+        if (previous != null) {
+            // Controller switch mid-session: do not leak previous controller's fallback.
+            confirmedTemperatureUnit.set(saved)
+            applyFallbackToAdapter(adapter, saved ?: TemperatureUnit.UNKNOWN)
+        } else if (saved != null && confirmedTemperatureUnit.get() == null) {
+            confirmedTemperatureUnit.set(saved)
+            applyFallbackToAdapter(adapter, saved)
+        }
+    }
+
+    /**
+     * Effective unit precedence for installed session polls/refreshes:
      * 1. Controller-reported / adapter-declared unit already on [snap]
      * 2. Saved or session fallback ([confirmedTemperatureUnit])
      * 3. UNKNOWN (heat commands stay blocked)
      *
-     * This runs on every connect/poll/refresh and therefore **never writes
-     * preferences**: controller-reported units are authoritative on their own and
-     * are not persisted; a saved fallback is only ever written by an explicit user
-     * confirmation. This is what keeps "Forget" forgotten across polling,
-     * refresh, reconnect, and process restarts.
+     * Never mutates global identity from a candidate that is not installed.
      */
     private fun reconcileEffectiveTemperatureUnit(
         adapter: PoolSystemAdapter,
         snap: SiteSnapshot,
         expectedGeneration: Int
     ): SiteSnapshot {
-        updateControllerIdentity(adapter, expectedGeneration)
+        // Mid-session identity updates only for the installed adapter/generation.
+        if (!closed.get() && connectionGeneration.get() == expectedGeneration &&
+            adapterRef.get() === adapter
+        ) {
+            val identity = readCandidateIdentity(adapter)
+            if (identity != null && identity != activeControllerIdentity.get()) {
+                applyInstalledIdentity(identity, adapter)
+            }
+        }
         when (snap.temperatureUnitSource) {
             TemperatureUnitSource.CONTROLLER,
-            TemperatureUnitSource.ADAPTER -> return snap // authoritative — never persisted
+            TemperatureUnitSource.ADAPTER -> return snap
             TemperatureUnitSource.SAVED_OR_SESSION,
-            TemperatureUnitSource.UNKNOWN -> Unit // may still need the fallback below
+            TemperatureUnitSource.UNKNOWN -> Unit
         }
 
         if (snap.temperatureUnit != TemperatureUnit.UNKNOWN &&
@@ -816,41 +969,6 @@ class SiteSession(
         if (fallback == TemperatureUnit.UNKNOWN) return snap
         applyFallbackToAdapter(adapter, fallback)
         return snap.withConfirmedUnit(fallback, TemperatureUnitSource.SAVED_OR_SESSION)
-    }
-
-    /**
-     * Learn the controller-reported preference identity once the adapter can
-     * provide it (post-CTRLCONFIG). Read-only against preferences; never writes.
-     *
-     * Guarded by [expectedGeneration]: a superseded connect attempt (user already
-     * started connecting elsewhere) resumes after its handshake and must not
-     * contaminate the newer session's identity, fallback, or UI flags.
-     *
-     * On the first identity of a session, restore that controller's saved fallback
-     * unless the user already confirmed a unit. If the identity *changes*
-     * mid-session (reconnect reached a different physical controller), the previous
-     * controller's fallback must not leak onto it — adopt the new controller's own
-     * saved value, or none.
-     */
-    private fun updateControllerIdentity(adapter: PoolSystemAdapter, expectedGeneration: Int) {
-        if (closed.get() || connectionGeneration.get() != expectedGeneration) return
-        val identity =
-            (adapter as? ControllerPreferenceIdentityProvider)?.controllerPreferenceIdentity()
-                ?: return
-        val previous = activeControllerIdentity.get()
-        if (identity == previous) return
-        activeControllerIdentity.set(identity)
-        _canRememberTemperatureUnit.value = true
-        val saved = ControllerTempUnitStore.load(settings, identity)
-        _savedTemperatureUnit.value = saved
-        if (previous != null) {
-            // Controller switch mid-session: drop the old controller's fallback.
-            confirmedTemperatureUnit.set(saved)
-            applyFallbackToAdapter(adapter, saved ?: TemperatureUnit.UNKNOWN)
-        } else if (saved != null && confirmedTemperatureUnit.get() == null) {
-            // First identity: restore unless the user already confirmed this session.
-            confirmedTemperatureUnit.set(saved)
-        }
     }
 
     private fun applyFallbackToAdapter(adapter: PoolSystemAdapter?, unit: TemperatureUnit?) {

@@ -9,13 +9,16 @@ import java.nio.charset.StandardCharsets
 /**
  * Versioned pure-Kotlin codec for the decrypted saved-pools vault payload.
  * Rejects unknown versions and truncated/malformed data without excessive allocation.
+ *
+ * Schema v1 (PR #3 unmerged — preferred flag included; no released migration required):
+ * after preferredRoute UTF, write boolean isPreferred.
  */
 object SavedPoolCodec {
     const val SCHEMA_VERSION: Int = 1
     private const val MAGIC = "WCSV"
     private const val MAX_PROFILES = 50
     private const val MAX_STRING = 4_096
-    private const val MAX_PAYLOAD = 512_000
+    const val MAX_PAYLOAD = 512_000
 
     fun encode(profiles: List<SavedPoolProfile>): ByteArray {
         require(profiles.size <= MAX_PROFILES) { "Too many profiles" }
@@ -34,6 +37,7 @@ object SavedPoolCodec {
                 out.writeLong(p.createdAtMs)
                 out.writeLong(p.lastSuccessAtMs)
                 out.writeUTF(p.preferredRoute.name)
+                out.writeBoolean(p.isPreferred)
                 out.writeInt(p.routes.size)
                 for (r in p.routes) {
                     when (r) {
@@ -101,6 +105,7 @@ object SavedPoolCodec {
                     val created = inp.readLong()
                     val lastSuccess = inp.readLong()
                     val preferred = SavedRouteKind.valueOf(inp.readUTF())
+                    val isPreferred = inp.readBoolean()
                     val routeCount = inp.readInt()
                     if (routeCount < 0 || routeCount > 8) {
                         throw VaultException(VaultHealth.CORRUPT, "Invalid route count")
@@ -152,11 +157,11 @@ object SavedPoolCodec {
                         createdAtMs = created,
                         lastSuccessAtMs = lastSuccess,
                         preferredRoute = preferred,
-                        routes = routes
+                        routes = routes,
+                        isPreferred = isPreferred
                     )
                 }
                 if (inp.available() != 0) {
-                    // Trailing bytes are suspicious but not always fatal; reject for safety.
                     throw VaultException(VaultHealth.CORRUPT, "Trailing vault data")
                 }
                 profiles

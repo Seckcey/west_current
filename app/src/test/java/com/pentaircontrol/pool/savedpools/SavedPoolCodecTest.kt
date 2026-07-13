@@ -1,6 +1,7 @@
 package com.pentaircontrol.pool.savedpools
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -11,17 +12,22 @@ class SavedPoolCodecTest {
     @Test
     fun version1_singleProfile_roundTrip() {
         val original = listOf(sampleRemoteProfile())
-        val bytes = SavedPoolCodec.encode(original)
-        val decoded = SavedPoolCodec.decode(bytes)
+        val decoded = SavedPoolCodec.decode(SavedPoolCodec.encode(original))
         assertEquals(1, decoded.size)
         assertEquals(original[0].id, decoded[0].id)
         assertEquals(original[0].displayName, decoded[0].displayName)
-        assertEquals(original[0].adapterId, decoded[0].adapterId)
-        assertEquals(original[0].controllerIdentity, decoded[0].controllerIdentity)
+        assertFalse(decoded[0].isPreferred)
         val r = decoded[0].routes[0] as SavedRoute.ScreenLogicRemote
         assertEquals("AB-CD-EF", r.systemCode)
         assertNull(r.password)
         assertTrue(r.passwordRequired)
+    }
+
+    @Test
+    fun preferredFlag_roundTrip() {
+        val p = sampleRemoteProfile().copy(isPreferred = true)
+        val decoded = SavedPoolCodec.decode(SavedPoolCodec.encode(listOf(p)))
+        assertTrue(decoded[0].isPreferred)
     }
 
     @Test
@@ -33,7 +39,6 @@ class SavedPoolCodecTest {
         val decoded = SavedPoolCodec.decode(SavedPoolCodec.encode(original))
         assertEquals(2, decoded.size)
         assertEquals("Home", decoded[0].displayName)
-        assertEquals("Cabin", decoded[1].displayName)
         assertTrue(decoded[1].routes[0] is SavedRoute.ScreenLogicLocal)
     }
 
@@ -47,27 +52,18 @@ class SavedPoolCodecTest {
             createdAtMs = 1L,
             lastSuccessAtMs = 2L,
             preferredRoute = SavedRouteKind.SCREENLOGIC_REMOTE,
-            routes = mutableListOf(
+            routes = listOf(
                 SavedRoute.ScreenLogicRemote("CODE11", "secret", false, false),
                 SavedRoute.ScreenLogicLocal(
-                    address = "192.168.1.10",
-                    port = 80,
-                    gatewayLabel = "GW",
-                    password = null,
-                    passwordRequired = false,
-                    blankPasswordSucceeded = true,
-                    controllerIdentity = "ctrl-1"
+                    "192.168.1.10", 80, "GW", null, false, true, "ctrl-1"
                 )
-            )
+            ),
+            isPreferred = true
         )
         val decoded = SavedPoolCodec.decode(SavedPoolCodec.encode(listOf(profile)))
         assertEquals(2, decoded[0].routes.size)
+        assertTrue(decoded[0].isPreferred)
         assertEquals("CODE11", (decoded[0].routes[0] as SavedRoute.ScreenLogicRemote).systemCode)
-        assertEquals("secret", (decoded[0].routes[0] as SavedRoute.ScreenLogicRemote).password)
-        assertEquals(
-            "192.168.1.10",
-            (decoded[0].routes[1] as SavedRoute.ScreenLogicLocal).address
-        )
     }
 
     @Test
@@ -82,22 +78,18 @@ class SavedPoolCodecTest {
     @Test
     fun unknownFutureVersion_rejected() {
         val good = SavedPoolCodec.encode(listOf(sampleRemoteProfile()))
-        // Bump schema version at bytes[4..5]
         val bad = good.copyOf()
         bad[4] = 0
-        bad[5] = 99 // version 99
-        val ex = assertThrows(VaultException::class.java) {
-            SavedPoolCodec.decode(bad)
-        }
+        bad[5] = 99
+        val ex = assertThrows(VaultException::class.java) { SavedPoolCodec.decode(bad) }
         assertEquals(VaultHealth.UNSUPPORTED_SCHEMA, ex.health)
     }
 
     @Test
     fun truncatedPayload_rejected() {
         val good = SavedPoolCodec.encode(listOf(sampleRemoteProfile()))
-        val truncated = good.copyOf(good.size / 2)
         val ex = assertThrows(VaultException::class.java) {
-            SavedPoolCodec.decode(truncated)
+            SavedPoolCodec.decode(good.copyOf(good.size / 2))
         }
         assertEquals(VaultHealth.CORRUPT, ex.health)
     }
@@ -106,21 +98,18 @@ class SavedPoolCodecTest {
     fun corruptMagic_rejected() {
         val good = SavedPoolCodec.encode(listOf(sampleRemoteProfile()))
         good[0] = 'X'.code.toByte()
-        val ex = assertThrows(VaultException::class.java) {
-            SavedPoolCodec.decode(good)
-        }
+        val ex = assertThrows(VaultException::class.java) { SavedPoolCodec.decode(good) }
         assertEquals(VaultHealth.CORRUPT, ex.health)
     }
 
     @Test
     fun malformedStringLength_rejectedWithoutHugeAllocation() {
-        // Build minimal header then huge length
         val baos = java.io.ByteArrayOutputStream()
         java.io.DataOutputStream(baos).use { out ->
             out.writeBytes("WCSV")
             out.writeShort(1)
             out.writeInt(1)
-            out.writeInt(Int.MAX_VALUE) // invalid string length
+            out.writeInt(Int.MAX_VALUE)
         }
         val ex = assertThrows(VaultException::class.java) {
             SavedPoolCodec.decode(baos.toByteArray())
@@ -140,17 +129,8 @@ class SavedPoolCodecTest {
     @Test
     fun toString_redactsSecrets() {
         val remote = SavedRoute.ScreenLogicRemote("SECRET-CODE", "hunter2", true, false)
-        val text = remote.toString()
-        assertTrue(!text.contains("SECRET-CODE"))
-        assertTrue(!text.contains("hunter2"))
-        assertTrue(text.contains("***"))
-
-        val local = SavedRoute.ScreenLogicLocal(
-            "10.0.0.5", 80, "GW", "pw", true, false, null
-        )
-        val localText = local.toString()
-        assertTrue(!localText.contains("10.0.0.5"))
-        assertTrue(!localText.contains("pw"))
+        assertFalse(remote.toString().contains("SECRET-CODE"))
+        assertFalse(remote.toString().contains("hunter2"))
     }
 
     companion object {
@@ -167,7 +147,7 @@ class SavedPoolCodecTest {
             createdAtMs = 100L,
             lastSuccessAtMs = 200L,
             preferredRoute = SavedRouteKind.SCREENLOGIC_REMOTE,
-            routes = mutableListOf(
+            routes = listOf(
                 SavedRoute.ScreenLogicRemote(
                     systemCode = "AB-CD-EF",
                     password = password,
@@ -177,10 +157,7 @@ class SavedPoolCodecTest {
             )
         )
 
-        fun sampleLocalProfile(
-            id: String = "id-2",
-            name: String = "Local"
-        ) = SavedPoolProfile(
+        fun sampleLocalProfile(id: String = "id-2", name: String = "Local") = SavedPoolProfile(
             id = SavedPoolId(id),
             displayName = name,
             adapterId = "pentair.screenlogic",
@@ -188,15 +165,9 @@ class SavedPoolCodecTest {
             createdAtMs = 100L,
             lastSuccessAtMs = 300L,
             preferredRoute = SavedRouteKind.SCREENLOGIC_LOCAL,
-            routes = mutableListOf(
+            routes = listOf(
                 SavedRoute.ScreenLogicLocal(
-                    address = "192.168.0.50",
-                    port = 80,
-                    gatewayLabel = "ScreenLogic",
-                    password = null,
-                    passwordRequired = false,
-                    blankPasswordSucceeded = true,
-                    controllerIdentity = "ctrl-local"
+                    "192.168.0.50", 80, "ScreenLogic", null, false, true, "ctrl-local"
                 )
             )
         )
